@@ -26,8 +26,8 @@ BarWidget {
     try { return JSON.parse(connection).services || [] } catch (e) { return [] }
   }
   readonly property bool connected: connectedServices.length > 0
-  readonly property var services: [{ id: "wolt", name: "Wolt" }, { id: "foodora", name: "Foodora" },
-    { id: "balikovna", name: "Balíkovna", parcels: true }, { id: "zasilkovna", name: "Zásilkovna", parcels: true }]
+  // Listed by the helper, one for each file in services/.
+  property var services: []
 
   property var deliveries: []
   // How each connected service answered last: "ok", "signin" or "error".
@@ -50,9 +50,8 @@ BarWidget {
 
   // Each service's own colour, in a shade that reads on a dark or a light ground.
   function brandOf(service, onDark) {
-    return ({ foodora: onDark ? "#ff4f93" : "#d70f64", wolt: onDark ? "#1fb6f2" : "#0079b0",
-      balikovna: onDark ? "#ffcf24" : "#002776",
-      zasilkovna: onDark ? "#ff5745" : "#ba1b02" })[service] || Commons.Color.accent
+    var known = services.find(function(s) { return s.id === service })
+    return known ? known.colors[onDark ? 0 : 1] : Commons.Color.accent
   }
 
   function isParcel(delivery) { return delivery.kind === "parcel" }
@@ -212,18 +211,22 @@ BarWidget {
   }
   onPopupOpenChanged: if (popupOpen) refresh()
   Component.onCompleted: {
-    // A file that is missing when the widget loads is never watched.
-    if (connection === "") creator.running = true
-    else if (autoRefresh) refresh()
+    starter.running = true
+    if (connection !== "" && autoRefresh) refresh()
   }
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("../i18n") }
   Commons.WatchedFile { id: connectedFile; path: root.statePath }
 
   Process {
-    id: creator
+    id: starter
     command: [root.helper, "init"]
-    onExited: connectedFile.reread()
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: { try { root.services = JSON.parse(text) } catch (e) { root.helperFailed = true } }
+    }
+    // A file that is missing when the widget loads is never watched.
+    onExited: if (root.connection === "") connectedFile.reread()
   }
 
   // Stays running while the user signs in, in a browser window of its own.

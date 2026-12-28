@@ -216,23 +216,24 @@ Column {
     // Parcels need no sign-in: one button for every carrier, which the number tells apart.
     Item {
       width: parent.width
-      height: add.implicitHeight
+      height: Math.max(add.implicitHeight, carriers.implicitHeight)
 
       PlainText {
         id: box
         anchors.left: parent.left
         anchors.verticalCenter: parent.verticalCenter
         text: "󰏖"
-        color: root.brandOf("balikovna")
+        color: Commons.Color.popups.text
         font.pixelSize: Style.font.icon
       }
       PlainText {
+        id: carriers
         anchors.left: box.right
         anchors.leftMargin: Style.space(8)
         anchors.right: add.left
         anchors.rightMargin: Style.space(8)
         anchors.verticalCenter: parent.verticalCenter
-        elide: Text.ElideRight
+        wrapMode: Text.WordWrap
         text: root.widget.services.filter(function(s) { return s.parcels }).map(function(s) { return s.name }).join(", ")
       }
       Button {

@@ -2,7 +2,7 @@
 """Delivery lookups for the io.github.sperum.deliveries bar widget.
 
   deliveries poll                 Print the deliveries in progress as JSON
-  deliveries init                 Create the empty connection file the widget watches
+  deliveries init                 Create the connection file the widget watches, and list the services
   deliveries connect <service>    Open a browser window to sign in, and keep the session
   deliveries connect wolt --paste Paste the session token instead
   deliveries disconnect <service>
@@ -11,833 +11,118 @@
   deliveries untrack <number>
   deliveries shape <service>      Describe the service's answers without personal values
 
+Each file in services/ is one service, found by itself: see CONTRIBUTING.md.
 Sessions live in the desktop keyring (secret-tool). They are never printed,
-logged, or put on a command line. Adding a service means adding a class like
-the ones below and listing it in PROVIDERS and in the widget's `services`.
+logged, or put on a command line.
 """
-import base64
 import fcntl
 import glob
-import getpass
-import html
+import importlib.util
 import json
-import math
 import os
 import re
-import select
 import shutil
 import signal
-import sqlite3
 import subprocess
 import sys
-import tempfile
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
-from datetime import datetime, timedelta
 
-APP = "omarchy-deliveries"
-MAX_BYTES = 2 * 1024 * 1024
-MAX_ORDERS = 5
-CACHE_SECONDS = 8          # one bar per monitor asks; only the first goes online
-DELIVERED_SECONDS = 600    # how long a finished order stays on the card
-CLOSE_METRES = 400
-SIGN_IN_SECONDS = 600
-TIME_CHANGE = 5 * 60      # an arrival time that moves less is not worth a notification
-IDLE_POLL, ACTIVE_POLL, COURIER_POLL, ERROR_POLL = 120, 30, 15, 120
-
-STATE_DIR = os.path.join(
-    os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "omarchy")
-RUN_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or STATE_DIR, APP)
-CONNECTED = os.path.join(STATE_DIR, "deliveries-connected.json")
-PARCELS = os.path.join(STATE_DIR, "deliveries-parcels.json")
-LANGUAGE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "omarchy", "language")
-CACHE = os.path.join(RUN_DIR, "cache.json")
+sys.dont_write_bytecode = True      # the shell reloads the plugin when its files change
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "lib"))
+import kit      # noqa: E402
 
 
-class AuthError(Exception):
-    """The service no longer accepts the saved session."""
-
-
-class ServiceError(Exception):
-    """A passing failure: network, rate limit, or an unexpected answer."""
-
-
-class NotFound(ServiceError):
-    """The service answered that it does not know this."""
-
-
-# ---------------------------------------------------------------- helpers
-
-def clean(value, limit=80):
-    """Plain, bounded, single-line text with nothing that reads as markup."""
-    if not isinstance(value, (str, int)) or isinstance(value, bool):
-        return ""
-    text = "".join(c if c.isprintable() else " " for c in str(value))
-    text = text.replace("<", "‹").replace(">", "›")
-    return re.sub(r"\s+", " ", text).strip()[:limit]
-
-
-def dig(value, *path):
-    for key in path:
-        value = value.get(key) if isinstance(value, dict) else None
-    return value
-
-
-def epoch_ms(value):
-    """Wolt writes dates as {"$date": ms}; ISO strings are accepted too."""
-    if isinstance(value, dict):
-        value = value.get("$date")
-    if isinstance(value, str):
+def load_services(folder):
+    """{id: Service class}, the id being the name of its file."""
+    found = {}
+    for path in sorted(glob.glob(os.path.join(glob.escape(folder), "[a-z]*.py"))):
+        name = os.path.basename(path)[:-3]
         try:
-            value = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000
-        except ValueError:
-            return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return int(value) if 1.5e12 < value < 5e12 else None
-
-
-def lon_lat(value):
-    """[lon, lat], possibly wrapped in GeoJSON `coordinates` once or twice."""
-    for _ in range(3):
-        if isinstance(value, dict):
-            value = value.get("coordinates")
-    if not isinstance(value, list) or len(value) != 2:
-        return None
-    if any(isinstance(n, bool) or not isinstance(n, (int, float)) for n in value):
-        return None
-    lon, lat = value
-    return (lon, lat) if abs(lon) <= 180 and abs(lat) <= 90 else None
-
-
-def metres(a, b):
-    p1, p2 = math.radians(a[1]), math.radians(b[1])
-    h = (math.sin((p2 - p1) / 2) ** 2
-         + math.cos(p1) * math.cos(p2) * math.sin(math.radians(b[0] - a[0]) / 2) ** 2)
-    return round(2 * 6371000 * math.asin(math.sqrt(min(1, h))))
-
-
-def write_json(path, value):
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    temporary = f"{path}.{os.getpid()}"
-    with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as file:
-        json.dump(value, file)
-    os.replace(temporary, path)
-
-
-def read_json(path):
-    try:
-        with open(path) as file:
-            value = json.load(file)
-        return value if isinstance(value, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def session_value(cookie):
-    """Sites store a token bare, or as a URL-encoded quoted string."""
-    return urllib.parse.unquote(cookie or "").strip().strip('"')
-
-
-def jwt_expiry(token):
-    """When a token ends. Read only to know when to ask for a new sign-in."""
-    try:
-        body = token.split(".")[1]
-        expiry = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))).get("exp")
-        return expiry if isinstance(expiry, (int, float)) else None
-    except (AttributeError, IndexError, ValueError):
-        return None
-
-
-def item_list(rows, count_key):
-    rows = [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
-    counted = [{"name": clean(r.get("name"), 80), "count": r.get(count_key)} for r in rows[:40]]
-    return [{**r, "count": r["count"] if type(r["count"]) is int and 0 < r["count"] < 1000 else 1}
-            for r in counted if r["name"]]
-
-
-def route_done(store, here, home):
-    """How far along the courier is, 0 at the store and 1 at the door."""
-    if not (store and here and home):
-        return None
-    done, left = metres(store, here), metres(here, home)
-    return round(done / (done + left), 3) if done + left else None
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A redirect would carry the Authorization header to another address."""
-
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-OPENER = urllib.request.build_opener(NoRedirect)
-
-
-def request_json(url, headers, form=None, method=None):
-    data = urllib.parse.urlencode(form).encode() if form else None
-    request = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with OPENER.open(request, timeout=15) as response:
-            body = response.read(MAX_BYTES + 1)
-    except urllib.error.HTTPError as error:
-        if error.code == 401 or (form and error.code in (400, 403)):
-            raise AuthError(f"HTTP {error.code}") from None
-        raise (NotFound if error.code == 404 else ServiceError)(f"HTTP {error.code}") from None
-    except (OSError, ValueError) as error:
-        raise ServiceError(type(error).__name__) from None
-    if len(body) > MAX_BYTES:
-        raise ServiceError("response too large")
-    try:
-        return json.loads(body)
-    except ValueError:
-        raise ServiceError("response is not JSON") from None
-
-
-# ---------------------------------------------------------------- keyring
-
-def load_secret(service):
-    try:
-        result = subprocess.run(["secret-tool", "lookup", "application", APP, "service", service],
-                                capture_output=True, text=True, timeout=30)
-        value = json.loads(result.stdout) if result.returncode == 0 else {}
-        return value if isinstance(value, dict) else {}
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return {}
-
-
-def save_secret(service, value):
-    try:
-        subprocess.run(["secret-tool", "store", "--label", f"Omarchy deliveries: {service}",
-                        "application", APP, "service", service],
-                       input=json.dumps(value), text=True, check=True, timeout=30,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError):
-        raise ServiceError("keyring unavailable") from None
-
-
-def clear_secret(service):
-    subprocess.run(["secret-tool", "clear", "application", APP, "service", service],
-                   check=False, timeout=30)
-
-
-# ---------------------------------------------------------------- browser
-
-class Cancelled(Exception):
-    """The sign-in window was closed, or nobody signed in."""
-
-
-class NoBrowser(Exception):
-    """No Chromium-based browser is installed."""
-
-
-BROWSERS = ("google-chrome-stable", "chromium", "brave", "vivaldi-stable", "microsoft-edge-stable")
-
-
-def browser_command(profile, *arguments):
-    program = next(filter(None, map(shutil.which, BROWSERS)), None)
-    if not program:
-        raise NoBrowser()
-    # Extensions installed for every profile open welcome tabs of their own.
-    return [program, f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
-            "--disable-extensions", *arguments]
-
-
-def stop(process):
-    if process.poll() is None:
-        os.killpg(process.pid, signal.SIGTERM)
-        process.wait(10)
-
-
-def cookie_saved(provider, profile):
-    """When the sign-in cookie was last saved in our own profile, 0 if never.
-
-    Its value is not read. Chrome holds a lock on the file, and writes it about
-    every 30 seconds; a half-written one simply counts as not there yet.
-    """
-    newest = 0
-    for path in glob.glob(os.path.join(glob.escape(profile), "**", "Cookies"), recursive=True):
-        try:
-            store = sqlite3.connect(f"file:{urllib.parse.quote(path)}?immutable=1", uri=True)
-            try:
-                row = store.execute("SELECT max(last_update_utc) FROM cookies WHERE name = ? AND ltrim(host_key, '.') IN (?, ?)",
-                                    (provider.COOKIE, provider.DOMAIN, "www." + provider.DOMAIN)).fetchone()
-            finally:
-                store.close()
-            newest = max(newest, row[0] or 0)
-        except sqlite3.Error:
-            pass
-    return newest
-
-
-def sign_in_window(provider, profile):
-    """An ordinary window that nothing watches or drives. It is closed once the
-    sign-in cookie reaches the disk, unless the user closes it first."""
-    before = cookie_saved(provider, profile)
-    window = subprocess.Popen(browser_command(profile, "--new-window", provider.SIGN_IN), start_new_session=True,
-                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    deadline = time.monotonic() + SIGN_IN_SECONDS
-    try:
-        while window.poll() is None and time.monotonic() < deadline and cookie_saved(provider, profile) <= before:
-            time.sleep(1)
-    finally:
-        stop(window)
-
-
-class Browser:
-    """Reads the cookies of our own profile once its window is closed.
-
-    Unseen, on a blank page, so no site is visited. Chrome is spoken to over a
-    private pipe: no debugging port is opened, and the everyday profile is not used.
-    """
-
-    def __init__(self, profile):
-        command = browser_command(profile, "--headless=new", "--remote-debugging-pipe", "about:blank")
-        pairs = [os.pipe(), os.pipe()]
-        # Clear of 3 and 4, where Chrome expects its two ends.
-        theirs_in, self.write = (fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 10) for fd in pairs[0])
-        self.read, theirs_out = (fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 10) for fd in pairs[1])
-        for fd in pairs[0] + pairs[1]:
-            os.close(fd)
-
-        def place():
-            os.dup2(theirs_in, 3)
-            os.dup2(theirs_out, 4)
-
-        self.process = subprocess.Popen(
-            command,
-            preexec_fn=place, pass_fds=(3, 4), start_new_session=True,
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        os.close(theirs_in)
-        os.close(theirs_out)
-        self.buffer, self.serial = b"", 0
-
-    def call(self, method, timeout=10):
-        self.serial += 1
-        try:
-            os.write(self.write, json.dumps({"id": self.serial, "method": method}).encode() + b"\0")
-            deadline = time.monotonic() + timeout
-            while True:
-                while b"\0" in self.buffer:
-                    message, self.buffer = self.buffer.split(b"\0", 1)
-                    message = json.loads(message)
-                    if message.get("id") == self.serial:
-                        return message.get("result") or {}
-                left = deadline - time.monotonic()
-                if left <= 0 or not select.select([self.read], [], [], left)[0]:
-                    return {}
-                chunk = os.read(self.read, 65536)
-                if not chunk:
-                    raise Cancelled()
-                self.buffer += chunk
-        except OSError:
-            raise Cancelled() from None
-
-    def cookies(self, domain):
-        return {c["name"]: c["value"] for c in self.call("Storage.getCookies").get("cookies", [])
-                if c.get("domain", "").lstrip(".") in (domain, "www." + domain)}
-
-    def close(self):
-        try:
-            self.call("Browser.close", timeout=3)
-        except Cancelled:
-            pass
-        for fd in (self.read, self.write):
-            os.close(fd)
-        try:
-            self.process.wait(5)
-        except subprocess.TimeoutExpired:
-            stop(self.process)
-
-
-def sign_in(provider):
-    """Let the user sign in, and return a session the service accepts."""
-    kept = provider.KEEP_PROFILE
-    profile = profile_path(provider) if kept else tempfile.mkdtemp(prefix="sign-in-", dir=RUN_DIR)
-    os.makedirs(profile, mode=0o700, exist_ok=True)
-    try:
-        sign_in_window(provider, profile)
-        browser = Browser(profile)
-        try:
-            token = session_value(browser.cookies(provider.DOMAIN).get(provider.COOKIE))
-        finally:
-            browser.close()
-        if not token or not provider.usable(token):
-            raise AuthError("not signed in")
-        return token
-    finally:
-        if not kept:
-            shutil.rmtree(profile, ignore_errors=True)
-
-
-def profile_path(provider):
-    return os.path.join(STATE_DIR, "deliveries-browser", provider.DOMAIN)
-
-
-# ---------------------------------------------------------------- Wolt
-
-class Wolt:
-    name = "Wolt"
-    DOMAIN, SIGN_IN, COOKIE = "wolt.com", "https://wolt.com/", "__wrtoken"
-    # Our first use of the token ends the window's session, so nothing to keep.
-    KEEP_PROFILE = False
-    AUTH = "https://authentication.wolt.com/v1/wauth2/access_token"
-    ORDERS = "https://consumer-api.wolt.com/order-xp/web/v1/pages/orders?limit=5"
-    TRACKING = "https://restaurant-api.wolt.com/v2/order_details/purchase_tracking/"
-    HEADERS = {"Origin": "https://wolt.com", "Referer": "https://wolt.com/", "Accept": "application/json",
-               "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) omarchy-deliveries/1.0"}
-    STAGES = {"received": "received", "acknowledged": "accepted", "production": "preparing",
-              "ready": "ready", "picked_up": "delivering", "delivered": "delivered",
-              "rejected": "cancelled", "refunded": "cancelled", "cancelled": "cancelled"}
-
-    def __init__(self):
-        self.secret = load_secret("wolt")
-
-    def refresh(self):
-        """Wolt replaces the refresh token on every use, so save it at once."""
-        token = self.secret.get("refresh")
-        if not token:
-            raise AuthError("not connected")
-        answer = request_json(self.AUTH, self.HEADERS, {"grant_type": "refresh_token", "refresh_token": token})
-        access, renewed = dig(answer, "access_token"), dig(answer, "refresh_token")
-        if not (isinstance(access, str) and access and isinstance(renewed, str) and renewed):
-            raise ServiceError("unexpected sign-in answer")
-        lifetime = answer.get("expires_in")
-        lifetime = lifetime if isinstance(lifetime, (int, float)) else 1800
-        self.secret = {"refresh": renewed, "access": access, "expires": time.time() + lifetime}
-        save_secret("wolt", self.secret)
-
-    def get(self, url):
-        if not self.secret.get("access") or time.time() > self.secret.get("expires", 0) - 120:
-            self.refresh()
-        for attempt in (0, 1):
-            try:
-                return request_json(url, {**self.HEADERS, "Platform": "Web",
-                                          "Authorization": "Bearer " + self.secret["access"]})
-            except AuthError:
-                if attempt:
-                    raise
-                self.refresh()
-
-    def poll(self, followed):
-        """Orders in progress, plus `followed` ones to learn how they ended."""
-        orders = dig(self.get(self.ORDERS), "orders")
-        if not isinstance(orders, list):
-            raise ServiceError("unexpected order list")
-        ids = [dig(o, "purchase_id") for o in orders
-               if dig(o, "telemetry", "order_status_type") == "IN_PROGRESS"]
-        ids = [i for i in dict.fromkeys(ids + followed)
-               if isinstance(i, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", i)]
-        return [self.parse(i, self.get(self.TRACKING + i)) for i in ids[:MAX_ORDERS]]
-
-    @classmethod
-    def parse(cls, order_id, data):
-        order = dig(data, "order_details")
-        if isinstance(order, list):
-            order = order[0] if order else None
-        if not isinstance(order, dict):
-            raise ServiceError("unexpected tracking answer")
-        drivers = data.get("drivers") or order.get("drivers")
-        drivers = [d for d in drivers if isinstance(d, dict)] if isinstance(drivers, list) else []
-        courier = next((d for d in drivers if d.get("delivering_your_order")), None)
-
-        stage = cls.STAGES.get(order.get("status"), "unknown")
-        if stage == "ready" and courier:
-            stage = "delivering"
-        distance = route = None
-        if stage == "delivering" and courier:
-            here, home = lon_lat(courier.get("location")), lon_lat(order.get("delivery_location"))
-            distance = metres(here, home) if here and home else None
-            route = route_done(lon_lat(order.get("venue_coordinates")), here, home)
-        items = order.get("items")
-        return {
-            "service": "wolt", "serviceName": cls.name, "id": order_id,
-            "title": clean(order.get("venue_name") or dig(order, "venue", "name")) or cls.name,
-            "stage": stage, "note": "",
-            "etaMs": epoch_ms(dig(courier, "delivery_eta")) or epoch_ms(order.get("delivery_eta")),
-            "etaMinMs": epoch_ms(order.get("delivery_eta_min")),
-            "etaMaxMs": epoch_ms(order.get("delivery_eta_max")),
-            "distance": distance, "route": route, "courier": "",
-            "itemList": (listing := item_list(items, "count")),
-            "orderNumber": clean(order.get("order_number"), 20),
-            "items": sum(i["count"] for i in listing) or (len(items) if isinstance(items, list) else 0),
-        }
-
-    @staticmethod
-    def ask():
-        print("Connect Wolt\n")
-        print("  1. Open a private browser window and sign in at https://wolt.com")
-        print("  2. Press F12, then Application > Cookies > https://wolt.com")
-        print("  3. Copy the value of the cookie named __wrtoken")
-        print("  4. Close the private window without signing out\n")
-        print("The value gives access to your Wolt account: paste it only here.")
-        print("It is kept in your keyring and is not shown as you paste.\n")
-        token = session_value(getpass.getpass("__wrtoken: "))
-        if not token:
-            raise ServiceError("nothing pasted")
-        return token
-
-    @staticmethod
-    def usable(token):
-        return True     # trying it would use it up; connect() does that once
-
-    def connect(self, token):
-        self.secret = {"refresh": token}
-        self.refresh()
-
-    def answers(self):
-        orders = self.get(self.ORDERS)
-        yield "orders", orders
-        for order in (dig(orders, "orders") or [])[:1]:
-            yield "tracking", self.get(self.TRACKING + order["purchase_id"])
-
-
-# ---------------------------------------------------------------- Foodora
-
-class Foodora:
-    """foodora.cz. Renewing its session sits behind a robot check, which is the
-    user's to answer: when the session ends the widget asks for a sign-in, and
-    the kept browser profile usually makes that a single click."""
-    name = "Foodora"
-    DOMAIN, SIGN_IN, COOKIE = "foodora.cz", "https://www.foodora.cz/", "token"
-    KEEP_PROFILE = True
-    API = "https://cz.fd-api.com/api/v5/tracking/"
-    HEADERS = {"Accept": "application/json", "X-FP-API-KEY": "volo", "User-Agent": "omarchy-deliveries/1.1"}
-
-    def __init__(self):
-        self.secret = load_secret("foodora")
-
-    @classmethod
-    def fetch(cls, path, token):
-        data = dig(request_json(cls.API + path, {**cls.HEADERS, "Authorization": "Bearer " + token}), "data")
-        if not isinstance(data, dict):
-            raise ServiceError("unexpected answer")
-        return data
-
-    def get(self, path):
-        token = self.secret.get("access")
-        if not token or time.time() > (self.secret.get("expires") or 9e15):
-            raise AuthError("session ended")
-        return self.fetch(path, token)
-
-    @classmethod
-    def usable(cls, token):
-        """A visitor's token does not open the order list; a customer's does."""
-        if time.time() > (jwt_expiry(token) or 9e15):
-            return False
-        try:
-            cls.fetch("active-orders", token)
-            return True
-        except (AuthError, ServiceError):
-            return False
-
-    def connect(self, token):
-        self.secret = {"access": token, "expires": jwt_expiry(token)}
-        save_secret("foodora", self.secret)
-
-    def poll(self, followed):
-        orders = self.get("active-orders").get("active_orders") or []
-        if not isinstance(orders, list):
-            raise ServiceError("unexpected order list")
-        orders = {o["code"]: o for o in orders if isinstance(dig(o, "code"), str)}
-        codes = [c for c in dict.fromkeys([*orders, *followed]) if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", c)]
-        return [self.parse(c, orders.get(c, {}), self.get("orders/" + c)) for c in codes[:MAX_ORDERS]]
-
-    @staticmethod
-    def stage(order, flags, words):
-        if flags.get("is_canceled") or flags.get("is_cancelled") or "CANCEL" in words:
-            return "cancelled"
-        if flags.get("is_delivered") or flags.get("is_completed") or order.get("is_delivered") is True:
-            return "delivered"
-        if flags.get("is_picked_up") or flags.get("is_picked_up_by_rider"):
-            return "delivering"
-        for found, stage in (("PICKED", "delivering"), ("ON_THE_WAY", "delivering"), ("ARRIVED", "delivering"),
-                             ("DELIVERED", "delivered"), ("PREPARING", "preparing"), ("COOKING", "preparing"),
-                             ("ACCEPTED_BY_VENDOR", "preparing"), ("ACCEPTED", "accepted"), ("RECEIVED", "received")):
-            if found in words:
-                return stage
-        return "unknown"
-
-    @staticmethod
-    def window(text, confirmed):
-        """"12:15 — 12:30", on the day and in the time zone of the confirmed time."""
-        times = re.findall(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", text) if isinstance(text, str) else []
-        try:
-            day = datetime.fromisoformat(confirmed["date_timezone_offset"])
-        except (TypeError, KeyError, ValueError):
-            return None, None
-        if len(times) != 2 or day.tzinfo is None:
-            return None, None
-        ends = [day.replace(hour=int(h), minute=int(m), second=0, microsecond=0) for h, m in times]
-        if ends[1] < ends[0]:      # across midnight
-            if day.hour < 12:
-                ends[0] -= timedelta(days=1)
-            else:
-                ends[1] += timedelta(days=1)
-        return tuple(int(e.timestamp() * 1000) for e in ends)
-
-    @classmethod
-    def parse(cls, code, listed, order):
-        flags = order.get("status_flags") if isinstance(order.get("status_flags"), dict) else {}
-        status = order.get("current_status") or order.get("status")
-        words = " ".join(str(w) for w in (
-            [status.get("message"), status.get("internal_status_code")] if isinstance(status, dict) else [status])).upper()
-        stage = cls.stage({**order, **listed}, flags, words)
-
-        def number(value):
-            try:
-                return float(value) if not isinstance(value, bool) and 0 <= float(value) <= 1440 else None
-            except (TypeError, ValueError):
-                return None
-
-        def place(value):
-            try:
-                point = [float(value["longitude"]), float(value["latitude"])]
-            except (TypeError, KeyError, ValueError):
-                return None
-            return lon_lat(point) if point != [0, 0] else None    # 0,0 means "no position"
-
-        promised = dig(listed, "delivery", "time") or {}
-        span = order.get("delivery_time_range") or promised.get("time_range")
-        low, high = number(dig(span, "lower")), number(dig(span, "upper"))
-        minutes = next((m for m in (number(order.get("eta")), number(dig(span, "median")), low, high)
-                        if m is not None), None)
-        now = time.time() * 1000
-        at = lambda m: None if m is None else int(now + m * 60000)
-        here, home = place(order.get("courier")), place(order.get("delivery_address") or order.get("order_address"))
-        products = order.get("order_products")
-        low_ms, high_ms = at(low), at(high)
-        if high_ms is None:
-            low_ms, high_ms = cls.window(dig(span, "range"), order.get("confirmed_delivery_time"))
-        moving = stage == "delivering" and here is not None
-        messages = dig(listed, "status_messages") or dig(order, "status_messages")
-        return {
-            "service": "foodora", "serviceName": cls.name, "id": code,
-            "title": clean(dig(listed, "vendor", "name") or dig(order, "vendor", "name")) or cls.name,
-            "stage": stage, "note": clean(dig(messages, "subtitle"), 120),
-            "etaMs": at(minutes), "etaMinMs": low_ms, "etaMaxMs": high_ms,
-            "distance": metres(here, home) if moving and home else None,
-            "route": route_done(place(order.get("vendor")), here, home) if moving else None,
-            "courier": (clean(dig(order, "courier", "name"), 40).split() or [""])[0] if moving else "",
-            "itemList": (listing := item_list(products, "quantity")),
-            "orderNumber": clean(code, 20), "items": sum(i["count"] for i in listing) or (len(products) if isinstance(products, list) else 0),
-        }
-
-    def answers(self):
-        orders = self.get("active-orders")
-        yield "active-orders", orders
-        for order in (orders.get("active_orders") or [])[:1]:
-            yield "tracking", self.get("orders/" + order["code"])
-
-
-PROVIDERS = {"wolt": Wolt, "foodora": Foodora}
+            spec = importlib.util.spec_from_file_location("service_" + name, path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            service = module.Service
+            if not issubclass(service, (kit.Orders, kit.Parcels)) or not service.name or len(service.COLORS) != 2:
+                raise TypeError("Service needs a base from kit, a name and two COLORS")
+            service.ID = name
+            found[name] = service
+        except Exception as error:      # one faulty file must not hide the others
+            print(f"{name}: {type(error).__name__}: {error}", file=sys.stderr)
+    return found
+
+
+SERVICES = load_services(os.path.join(ROOT, "services"))
+ORDERS = {i: s for i, s in SERVICES.items() if issubclass(s, kit.Orders)}
+PARCELS = {i: s for i, s in SERVICES.items() if issubclass(s, kit.Parcels)}
 
 
 # ---------------------------------------------------------------- parcels
 
-def day(value):
-    """The date at the start of a value, or nothing."""
-    match = re.match(r"\d{4}-\d\d-\d\d(?!\d)", value) if isinstance(value, str) else None
-    return match[0] if match else ""
-
-
-def language():
-    """The language picked in Omarchy, such as "fr" or "pt"."""
-    try:
-        with open(os.environ.get("OMARCHY_LANGUAGE_FILE") or LANGUAGE) as file:
-            return re.split(r"[-_.\s]", file.read(20).strip() + " ")[0].lower() or "en"
-    except (OSError, ValueError):
-        return "en"
-
-
-class Parcels:
-    """Parcels followed by number through a carrier's public tracking service.
-
-    No account: the number is all it takes. The status codes are not published;
-    the ones below are those open source trackers agree on or have seen.
-    """
-    EVERY = 1800
-    MAX = 10
-    AGENT = {"Accept": "application/json", "User-Agent": "omarchy-deliveries/1.4"}
-
-    def __init__(self):
-        saved = read_json(PARCELS).get(self.ID)
-        self.parcels = [p for p in saved if isinstance(p, dict) and re.fullmatch(self.NUMBER, str(p.get("id")))
-                        ][:self.MAX] if isinstance(saved, list) else []
-        # Kept on disk: a parcel's step can change while the computer is off.
-        self.before = {p["id"]: {"stage": p["stage"]} for p in self.parcels if p.get("stage")}
-
-    def save(self):
-        write_json(PARCELS, {**read_json(PARCELS), self.ID: self.parcels})
-
-    def poll(self, _followed):
-        found, kept = [], []
-        yesterday = time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400))
-        for parcel in self.parcels:
-            was = parcel.get("stage")
-            try:
-                item = {**self.blank(parcel), **self.parse(self.look_up(parcel["id"]))}
-            except NotFound:       # carriers forget a parcel some time after its delivery
-                if was in ENDED:
-                    continue
-                item = self.blank(parcel)
-            item["title"] = clean(parcel.get("name"), 40) or item["title"]
-            # Told already, and a day has passed: off the list.
-            if item["stage"] in ENDED and was == item["stage"] and item["changed"] < yesterday:
-                continue
-            found.append(item)
-            kept.append({**parcel, "stage": item["stage"] if item["stage"] != "unknown" else was})
-        if kept != self.parcels:
-            self.parcels = kept
-            self.save()
-        return found
-
-    @classmethod
-    def blank(cls, parcel):
-        return {
-            "service": cls.ID, "serviceName": cls.name, "kind": "parcel", "id": parcel["id"], "title": "",
-            "stage": "unknown", "note": "", "changed": "", "etaMs": None, "etaMinMs": None, "etaMaxMs": None,
-            "distance": None, "route": None, "orderNumber": parcel["id"], "items": 0, "itemList": [], "courier": "",
-            "history": [], "place": "", "until": "", "expected": {}, "grams": 0, "url": cls.PAGE + parcel["id"]}
-
-
-class Balikovna(Parcels):
-    """Czech Post and its Balíkovna points."""
-    ID, name = "balikovna", "Balíkovna"
-    URL = "https://b2c.cpost.cz/services/ParcelHistory/getDataAsJson?"
-    PAGE = "https://www.balikovna.cz/en/trace-package/-/balik/"
-    NUMBER = r"[A-Z]{2}\d{10}[A-Z]|[A-Z]{2}\d{9}[A-Z]{2}"
-    CODES = {code: stage for stage, codes in {
-        "registered": "-M -L",
-        "transit": "21 01 A1 -F -I -B -K 5K -E I2 75 C1 C5 D8 -C EZ FB F1 G1 51 8D 8T 8U 8Z 8O 8Q",
-        "out": "53", "pickup": "81 82 P2 G3", "delivered": "91 I1", "returned": "9V",
-        "attention": "95 96 97 98 9B 9E P3 13 8E"}.items() for code in codes.split()}
-
-    @classmethod
-    def look_up(cls, number):
-        answer = request_json(cls.URL + urllib.parse.urlencode(
-            {"idParcel": number, "language": "cz" if language() == "cs" else "en"}), cls.AGENT)
-        answer = next((a for a in answer if dig(a, "id") == number), None) if isinstance(answer, list) else None
-        states = dig(answer, "states", "state")
-        if not isinstance(states, list):
-            raise ServiceError("unexpected tracking answer")
-        if any(dig(s, "id") in ("-3", "-4") for s in states):
-            raise NotFound("unknown parcel")
-        return answer
-
-    @classmethod
-    def parse(cls, answer):
-        states = sorted((s for s in answer["states"]["state"] if isinstance(s, dict) and s.get("id") != "-1"),
-                        key=lambda s: day(s.get("date")))
-        known = [s for s in states if s.get("id") in cls.CODES]
-        last = known[-1] if known else {}
-        stage = cls.CODES.get(last.get("id"), "unknown")
-        about = dig(answer, "attributes") or {}
-        weight = about.get("weight")
-        hour = lambda v: v if isinstance(v, str) and re.fullmatch(r"\d\d?:\d\d", v) else ""
-        history = [{"date": day(s.get("date")), "text": clean(s.get("text"), 160), "place": clean(s.get("postoffice"), 60)}
-                   for s in states if s.get("id") not in ("42", "43")]      # messages to the recipient
-        return {
-            "stage": stage, "changed": day(last.get("date")), "place": clean(last.get("postoffice"), 60),
-            "history": [h for h in history if h["text"]][-12:],
-            "until": day(about.get("ulozeniDo")) if stage == "pickup" else "",
-            "expected": {"date": day(about.get("dorucovaniDate")), "from": hour(about.get("dorucovaniOd")),
-                         "to": hour(about.get("dorucovaniDo"))},
-            "grams": round(weight * 1000) if isinstance(weight, (int, float)) and 0 < weight < 1000 else 0}
-
-
-class Zasilkovna(Parcels):
-    """Zásilkovna, called Packeta outside Czechia. The answer also names the
-    recipient; that part is never read."""
-    ID, name = "zasilkovna", "Zásilkovna"
-    URL = "https://tracking.packeta.com/api/getPacketById/"
-    PAGE = "https://tracking.packeta.com/en/"
-    NUMBER = r"Z\d{10}"
-    LANGUAGES = "bg cs da de el en es et fi fr hr hu it lt lv pl pt ro ru sk sl sv uk".split()
-    CODES = {"997": "registered", "1": "registered", "31": "transit", "2": "pickup", "996": "pickup",
-             "3": "delivered", "5": "returned", **dict.fromkeys("4 20 21 22 24 33 998".split(), "attention")}
-
-    @classmethod
-    def look_up(cls, number):
-        spoken = language()
-        answer = request_json(f"{cls.URL}{number}/{spoken if spoken in cls.LANGUAGES else 'en'}", cls.AGENT, method="POST")
-        if dig(answer, "error") == "notFound":
-            raise NotFound("unknown parcel")
-        item = dig(answer, "item")
-        if str(dig(item, "barcode")).lstrip("Z") != number[1:]:
-            raise ServiceError("unexpected tracking answer")
-        return item
-
-    @classmethod
-    def parse(cls, item):
-        stage = cls.CODES.get(str(item.get("packetStatusId")), "unknown")
-        details = item.get("trackingDetails")
-        history = sorted(({"date": day(e.get("time")), "at": str(e.get("time")), "place": "",
-                           "text": clean(html.unescape(re.sub(r"<[^>]*>", "", str(e.get("text") or "")[:4000])), 200)}
-                          for e in (details if isinstance(details, list) else []) if isinstance(e, dict)),
-                         key=lambda e: e["at"])
-        history = [{k: e[k] for k in ("date", "text", "place")} for e in history if e["text"]][-12:]
-        return {
-            "stage": stage, "title": clean(item.get("sender"), 40), "history": history,
-            "note": clean(item.get("packetStatus"), 80) if stage in ("unknown", "attention") else "",
-            "changed": history[-1]["date"] if history else "",
-            "place": clean(item.get("branchAddress"), 80) if stage == "pickup" else "",
-            "until": day(item.get("storedUntil")) if stage == "pickup" else ""}
-
-
-TRACKERS = {"balikovna": Balikovna, "zasilkovna": Zasilkovna}
-
-
 def numbers_in(text):
-    """{number: name} for every parcel number in a text. The name is the cell
-    before the number, when the text is a table copied from a carrier's page."""
-    if re.fullmatch(r"\s*[1-9]\d{9}\s*", text):       # Zásilkovna also prints its number without the Z
-        return {"Z" + text.strip(): ""}
+    """[(name, [(service, number), ...])] for every parcel number in a text.
+
+    Carriers share formats, so one number can belong to several. The name is
+    the cell before it, when the text is a table copied from a carrier's page.
+    """
+    alone = [(i, s.number(text.strip())) for i, s in PARCELS.items() if s.ALONE and re.fullmatch(s.ALONE, text.strip())]
     found = {}
-    spaced = r"Z ?\d{3} ?\d{4} ?\d{3}"
-    for match in re.finditer(rf"(?<![A-Z0-9])(?:{Balikovna.NUMBER}|{spaced})(?![A-Z0-9])", text[:20000]):
-        cells = text[:match.start()].split("\n")[-1].split("\t")
-        name = clean(cells[-2], 40) if len(cells) > 1 and not cells[-1].strip() else ""
-        found.setdefault(match[0].replace(" ", ""), name)
-    return dict(list(found.items())[:Parcels.MAX])
-
-
-def tracker_of(number):
-    return next((t for t in TRACKERS.values() if re.fullmatch(t.NUMBER, number)), None)
+    for service, carrier in PARCELS.items():
+        written = carrier.WRITTEN or (None if carrier.ALONE else carrier.NUMBER)
+        for match in re.finditer(rf"(?<![A-Z0-9])(?:{written})(?![A-Z0-9])", text[:20000]) if written else ():
+            cells = text[:match.start()].split("\n")[-1].split("\t")
+            name = kit.clean(cells[-2], 40) if len(cells) > 1 and not cells[-1].strip() else ""
+            _, owners = found.setdefault(match.start(), (name, []))
+            if (service, carrier.number(match[0])) not in owners:
+                owners.append((service, carrier.number(match[0])))
+    if alone:
+        found.setdefault(-1, ("", []))[1].extend(alone)
+    unique = {}
+    for _, (name, owners) in sorted(found.items()):
+        unique.setdefault(tuple(owners), (name, owners))
+    return list(unique.values())[:kit.Parcels.MAX]
 
 
 def track(wanted):
-    """Follow these parcels; returns how many the carriers do not know."""
+    """Follow these parcels; returns how many no carrier knows."""
     unknown = 0
-    for number, name in wanted.items():
-        tracker = tracker_of(number)()
-        old = next((p for p in tracker.parcels if p["id"] == number), None)
-        if old:
-            old["name"] = name or old.get("name", "")
+    for name, owners in wanted:
+        failure = None
+        for service, number in owners:
+            carrier = PARCELS[service]()
+            old = next((p for p in carrier.parcels if p["id"] == number), None)
+            if old:
+                old["name"] = name or old.get("name", "")
+            else:
+                try:
+                    carrier.look_up(number)
+                except kit.NotFound:
+                    continue
+                except kit.ServiceError as error:      # another carrier may still know it
+                    failure = error
+                    continue
+                carrier.parcels = carrier.parcels[-(carrier.MAX - 1):] + [{"id": number, "name": name}]
+            carrier.save()
+            set_connected(service, True)
+            break
         else:
-            try:
-                tracker.look_up(number)
-            except NotFound:
-                unknown += 1
-                continue
-            tracker.parcels = tracker.parcels[-(tracker.MAX - 1):] + [{"id": number, "name": name}]
-        tracker.save()
-        set_connected(tracker.ID, True)
+            if failure:
+                raise failure
+            unknown += 1
     return unknown
 
 
-def untrack(number):
-    tracker = tracker_of(number)()
-    tracker.parcels = [p for p in tracker.parcels if p["id"] != number]
-    tracker.save()
-    set_connected(tracker.ID, bool(tracker.parcels))
+def untrack(owners):
+    for service, number in owners:
+        carrier = PARCELS[service]()
+        if any(p["id"] == number for p in carrier.parcels):
+            carrier.parcels = [p for p in carrier.parcels if p["id"] != number]
+            carrier.save()
+            set_connected(service, bool(carrier.parcels))
 
 
-# ---------------------------------------------------------------- commands
+# ---------------------------------------------------------------- polling
 
-ENDED = ("delivered", "cancelled", "returned")
 STAGES = ("received", "accepted", "preparing", "ready", "delivering", "delivered", "cancelled")
 
 
@@ -850,26 +135,26 @@ def events_between(before, now):
         return ["parcel." + stage] if stage not in (was, "unknown", "registered") else []
     if stage in STAGES and (was not in STAGES or STAGES.index(stage) > STAGES.index(was)):
         return [stage]
-    if stage == "delivering" and now["distance"] is not None and now["distance"] <= CLOSE_METRES and not before.get("near"):
+    if stage == "delivering" and now["distance"] is not None and now["distance"] <= kit.CLOSE_METRES and not before.get("near"):
         return ["close"]
     told = before.get("told")
-    if stage in STAGES[:5] and told and now["etaMs"] and abs(now["etaMs"] - told) >= TIME_CHANGE * 1000:
+    if stage in STAGES[:5] and told and now["etaMs"] and abs(now["etaMs"] - told) >= kit.TIME_CHANGE * 1000:
         return ["later" if now["etaMs"] > told else "sooner"]
     return []
 
 
 def poll(asked=False):
-    cache = read_json(CACHE)
+    cache = kit.read_json(kit.CACHE)
     now = time.time()
-    if 0 <= now - cache.get("at", 0) < CACHE_SECONDS:
+    if 0 <= now - cache.get("at", 0) < kit.CACHE_SECONDS:
         return {**cache["result"], "events": []}
 
     known, checked = cache.get("known", {}), cache.get("checked", {})
     deliveries, events, status, detail, remember = [], [], {}, "", {}
-    for service in read_json(CONNECTED).get("services", []):
-        if service not in PROVIDERS and service not in TRACKERS:
+    for service in kit.read_json(kit.CONNECTED).get("services", []):
+        if service not in SERVICES:
             continue
-        every = 0 if service in PROVIDERS else 60 if asked else TRACKERS[service].EVERY
+        every = 0 if service in ORDERS else 60 if asked else SERVICES[service].EVERY
         mine = {k: v for k, v in known.items() if v["service"] == service}
         if service in cache.get("ended", []):      # until the next sign-in
             status[service] = "signin"
@@ -880,14 +165,16 @@ def poll(asked=False):
             remember.update(mine)
             continue
         try:
-            provider = (PROVIDERS.get(service) or TRACKERS[service])()
+            provider = SERVICES[service]()
             followed = [v["id"] for v in mine.values() if not v.get("ended")]
-            found = provider.poll(followed)
+            found = [{**provider.blank(item), **item} for item in provider.poll(followed)]
             status[service], checked[service] = "ok", now
-        except AuthError:
+        except kit.AuthError:
             status[service], found = "signin", None
-        except ServiceError as error:
+        except kit.ServiceError as error:
             status[service], detail, found = "error", str(error), None
+        except Exception as error:      # one faulty service must not hide the others
+            status[service], detail, found = "error", f"{service}: {type(error).__name__}", None
         if found is None:      # keep what we last knew rather than blanking it
             remember.update(mine)
             continue
@@ -899,121 +186,122 @@ def poll(asked=False):
             events += [{"type": change, "title": item["title"], "number": item["id"][-5:], "etaMs": item["etaMs"], "wasMs": told} for change in changes]
             if changes or not told:
                 told = item["etaMs"] or told
-            ended = item["stage"] in ENDED
+            ended = item["stage"] in kit.ENDED
             remember[key] = {
                 "service": service, "id": item["id"], "stage": item["stage"], "item": item, "told": told,
-                "near": bool(before and before.get("near")) or (item["distance"] or 1e9) <= CLOSE_METRES,
+                "near": bool(before and before.get("near")) or (item["distance"] or 1e9) <= kit.CLOSE_METRES,
                 "ended": now if ended else None}
         # Ended orders are no longer looked up; show them a little longer.
-        remember.update({k: v for k, v in mine.items() if v.get("ended") and now - v["ended"] < DELIVERED_SECONDS})
+        remember.update({k: v for k, v in mine.items() if v.get("ended") and now - v["ended"] < kit.DELIVERED_SECONDS})
 
     urgency = ("out", "pickup", "attention", "transit", "registered")
     deliveries = sorted((v["item"] for v in remember.values()), key=lambda d: (
-        d["stage"] in ENDED, d.get("kind") == "parcel", d["etaMs"] or 9e15,
+        d["stage"] in kit.ENDED, d.get("kind") == "parcel", d["etaMs"] or 9e15,
         urgency.index(d["stage"]) if d["stage"] in urgency else 9))
-    stages = {d["stage"] for d in deliveries if d.get("kind") != "parcel"} - set(ENDED)
-    wait = (ERROR_POLL if "error" in status.values()
-            else COURIER_POLL if "delivering" in stages else ACTIVE_POLL if stages
-            else IDLE_POLL if any(s in PROVIDERS and state == "ok" for s, state in status.items())
-            else min((t.EVERY for t in TRACKERS.values()), default=IDLE_POLL))
+    stages = {d["stage"] for d in deliveries if d.get("kind") != "parcel"} - set(kit.ENDED)
+    wait = (kit.ERROR_POLL if "error" in status.values()
+            else kit.COURIER_POLL if "delivering" in stages else kit.ACTIVE_POLL if stages
+            else kit.IDLE_POLL if any(s in ORDERS and state == "ok" for s, state in status.items())
+            else min((t.EVERY for t in PARCELS.values()), default=kit.IDLE_POLL))
     result = {"deliveries": deliveries, "status": status, "detail": detail, "pollSeconds": wait,
               "at": int(now * 1000)}
-    write_json(CACHE, {"at": now, "result": result, "known": remember, "checked": checked,
+    kit.write_json(kit.CACHE, {"at": now, "result": result, "known": remember, "checked": checked,
                        "ended": [s for s, state in status.items() if state == "signin"]})
     return {**result, "events": events}
 
 
 def set_connected(service, on):
-    services = [s for s in read_json(CONNECTED).get("services", []) if s != service]
+    services = [s for s in kit.read_json(kit.CONNECTED).get("services", []) if s != service]
     # Forget this service's orders only, and have the next poll go online.
-    cache = read_json(CACHE)
-    write_json(CACHE, {"at": 0, "result": {}, "checked": {k: v for k, v in cache.get("checked", {}).items() if k != service},
+    cache = kit.read_json(kit.CACHE)
+    kit.write_json(kit.CACHE, {"at": 0, "result": {}, "checked": {k: v for k, v in cache.get("checked", {}).items() if k != service},
                        "ended": [s for s in cache.get("ended", []) if s != service],
                        "known": {k: v for k, v in cache.get("known", {}).items() if v["service"] != service}})
     # `at` makes the file differ each time, so the widget notices a reconnect.
-    write_json(CONNECTED, {"services": services + ([service] if on else []), "at": int(time.time())})
+    kit.write_json(kit.CONNECTED, {"services": services + ([service] if on else []), "at": int(time.time())})
 
 
 def shape(value, path=""):
     """Field names and types, with values only where they describe progress."""
     if isinstance(value, dict):
         for key, inner in value.items():
-            yield from shape(inner, f"{path}.{clean(key, 40)}")
+            yield from shape(inner, f"{path}.{kit.clean(key, 40)}")
     elif isinstance(value, list):
         yield f"{path}[] x{len(value)}"
         for inner in value[:1]:
             yield from shape(inner, path + "[]")
     else:
-        telling = isinstance(value, bool) or (re.search(r"status|stage|eta\b|delivery_time|poll_in|titles", path)
-                                              and not re.search(r"address|name$|phone|courier|driver", path))
-        yield f"{path}: {type(value).__name__}" + (f" = {clean(str(value), 60)}" if telling else "")
+        telling = isinstance(value, bool) or (re.search(r"(?i)status|stage|step|eta\b|estimatedtime|delivery_time|poll|titles|layout", path)
+                                              and not re.search(r"(?i)address|name$|phone|courier|driver", path))
+        yield f"{path}: {type(value).__name__}" + (f" = {kit.clean(str(value), 60)}" if telling else "")
 
 
 def main(args):
-    os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
+    os.makedirs(kit.RUN_DIR, mode=0o700, exist_ok=True)
     # One process at a time: two refreshes at once would end the Wolt session.
     if args in (["poll"], ["poll", "now"]):
-        with open(os.path.join(RUN_DIR, "lock"), "w") as lock:
+        with open(os.path.join(kit.RUN_DIR, "lock"), "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             print(json.dumps(poll(asked=len(args) == 2)))
         return 0
     if args == ["init"]:
-        if not os.path.exists(CONNECTED):
-            write_json(CONNECTED, {"services": []})
+        if not os.path.exists(kit.CONNECTED):
+            kit.write_json(kit.CONNECTED, {"services": []})
+        print(json.dumps([{"id": i, "name": s.name, "colors": s.COLORS, "parcels": i in PARCELS} for i, s in SERVICES.items()]))
         return 0
-    if len(args) == 2 and args[0] == "shape" and args[1] in PROVIDERS:
-        with open(os.path.join(RUN_DIR, "lock"), "w") as lock:
+    if len(args) == 2 and args[0] == "shape" and args[1] in ORDERS:
+        with open(os.path.join(kit.RUN_DIR, "lock"), "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            for title, answer in PROVIDERS[args[1]]().answers():
+            for title, answer in ORDERS[args[1]]().answers():
                 print(f"== {title}")
                 print("\n".join(shape(answer)))
         return 0
     if args and args[0] in ("track", "untrack") and len(args) <= 3:
         if len(args) > 1:
-            wanted = {number: clean(args[2], 40) if len(args) > 2 else "" for number in numbers_in(args[1].upper())}
+            wanted = [(kit.clean(args[2], 40) if len(args) > 2 else "", found) for _, found in numbers_in(args[1].upper())]
         elif args[0] == "track":
             copied = subprocess.run(["wl-paste", "--no-newline", "--type", "text"], capture_output=True, timeout=5).stdout
             wanted = numbers_in(copied[:80000].decode("utf-8", "replace"))
         else:
-            wanted = {}
+            wanted = []
         if not wanted:
             print("No parcel number there.")
             return 5
-        with open(os.path.join(RUN_DIR, "lock"), "w") as lock:
+        with open(os.path.join(kit.RUN_DIR, "lock"), "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if args[0] == "untrack":
-                for number in wanted:
-                    untrack(number)
+                for _, found in wanted:
+                    untrack(found)
                 return 0
             try:
                 return 6 if track(wanted) == len(wanted) else 0
-            except (AuthError, ServiceError) as error:
+            except (kit.AuthError, kit.ServiceError) as error:
                 print(f"Could not look the parcel up: {error}")
                 return 7
-    paste = args == ["connect", "wolt", "--paste"]
-    if (len(args) == 2 or paste) and args[0] in ("connect", "disconnect") and args[1] in PROVIDERS:
+    paste = len(args) == 3 and args[0] == "connect" and args[2] == "--paste" and hasattr(ORDERS.get(args[1]), "ask")
+    if (len(args) == 2 or paste) and args[0] in ("connect", "disconnect") and args[1] in ORDERS:
         command, service = args[:2]
-        provider = PROVIDERS[service]
+        provider = ORDERS[service]
         try:
             # Before taking the lock, so an open sign-in never stalls the bar.
-            token = None if command == "disconnect" else provider.ask() if paste else sign_in(provider)
-            with open(os.path.join(RUN_DIR, "lock"), "w") as lock:
+            token = None if command == "disconnect" else provider.ask() if paste else kit.sign_in(provider)
+            with open(os.path.join(kit.RUN_DIR, "lock"), "w") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 if token:
                     provider().connect(token)
                 else:
-                    clear_secret(service)
-                    shutil.rmtree(profile_path(provider), ignore_errors=True)
+                    kit.clear_secret(service)
+                    shutil.rmtree(kit.profile_path(provider), ignore_errors=True)
                 set_connected(service, bool(token))
-        except Cancelled:
+        except kit.Cancelled:
             return 3
-        except NoBrowser:
+        except kit.NoBrowser:
             print("No Chromium-based browser found.")
             return 4
-        except AuthError:
+        except kit.AuthError:
             print("The service did not accept that session. Sign in again.")
             return 1
-        except ServiceError as error:
+        except kit.ServiceError as error:
             print(f"Could not connect: {error}")
             return 1
         print("Connected." if token else "Disconnected.")

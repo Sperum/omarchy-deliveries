@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.0 – 2026-12-28
+
+- Follows Glovo orders. Written from what two open source projects describe, and not yet tried with a real order.
+- Each service is now one file in `services/`, found by itself. Adding a carrier such as DHL needs no other change.
+- Several carriers can share a number format: each is asked in turn.
+- A service that fails can no longer hide the others.
+
 ## 1.4.0 – 2026-12-28
 
 First release of this fork of [Glovo Tracker](https://github.com/Carloj005/omarchy-glovo-tracker) 1.2.0.

@@ -20,87 +20,87 @@ def payload(status="ready", location=(14.4378, 50.0755), mine=True, **extra):
 
 class Parsing(unittest.TestCase):
     def test_courier(self):
-        item = d.Wolt.parse("a", payload())
+        item = d.SERVICES["wolt"].parse("a", payload())
         self.assertEqual((item["stage"], item["items"], item["etaMs"]), ("delivering", 2, 1798480000000))
         self.assertTrue(450 < item["distance"] < 600)
 
     def test_courier_on_another_order(self):
-        item = d.Wolt.parse("a", payload(mine=False))
+        item = d.SERVICES["wolt"].parse("a", payload(mine=False))
         self.assertEqual((item["stage"], item["distance"]), ("ready", None))
 
     def test_list_and_iso(self):
-        item = d.Wolt.parse("a", {"order_details": [{"status": "picked_up", "venue": {"name": "X"},
+        item = d.SERVICES["wolt"].parse("a", {"order_details": [{"status": "picked_up", "venue": {"name": "X"},
                                                      "delivery_eta": "2026-12-28T20:15:00Z"}]})
         self.assertEqual((item["title"], item["stage"]), ("X", "delivering"))
         self.assertIsNotNone(item["etaMs"])
 
     def test_hostile_values(self):
-        item = d.Wolt.parse("a", payload(status="new", venue_name='<img src="https://example.invalid/t">\n' + "x" * 500,
+        item = d.SERVICES["wolt"].parse("a", payload(status="new", venue_name='<img src="https://example.invalid/t">\n' + "x" * 500,
                                          delivery_eta={"$date": "nope"}, delivery_location=[1, "2"]))
         self.assertNotRegex(item["title"], r"[<>\n]")
         self.assertLessEqual(len(item["title"]), 80)
         self.assertEqual((item["stage"], item["etaMs"]), ("unknown", None))
-        with self.assertRaises(d.ServiceError):
-            d.Wolt.parse("a", {"order_details": None})
+        with self.assertRaises(d.kit.ServiceError):
+            d.SERVICES["wolt"].parse("a", {"order_details": None})
 
 
 class Polling(unittest.TestCase):
     def setUp(self):
-        if os.path.exists(d.CACHE):
-            os.unlink(d.CACHE)
+        if os.path.exists(d.kit.CACHE):
+            os.unlink(d.kit.CACHE)
         d.set_connected("wolt", True)
         self.clock = 1798470000.0
 
     def step(self, *items, error=None):
         self.clock += 60
         with mock.patch.object(d.time, "time", lambda: self.clock), \
-             mock.patch.object(d, "load_secret", lambda s: {}), \
-             mock.patch.object(d.Wolt, "poll", side_effect=error, return_value=list(items)) as call:
+             mock.patch.object(d.kit, "load_secret", lambda s: {}), \
+             mock.patch.object(d.SERVICES["wolt"], "poll", side_effect=error, return_value=list(items)) as call:
             result = d.poll()
         self.followed = call.call_args.args[0] if call.called else None
         return result, [e["type"] for e in result["events"]]
 
     def test_life_of_an_order(self):
-        parse = d.Wolt.parse
-        self.assertEqual(self.step()[0]["pollSeconds"], d.IDLE_POLL)
+        parse = d.SERVICES["wolt"].parse
+        self.assertEqual(self.step()[0]["pollSeconds"], d.kit.IDLE_POLL)
         self.assertEqual(self.step(parse("a", payload("production", mine=False)))[1], [])
         result, events = self.step(parse("a", payload()))
-        self.assertEqual((result["pollSeconds"], events), (d.COURIER_POLL, ["delivering"]))
+        self.assertEqual((result["pollSeconds"], events), (d.kit.COURIER_POLL, ["delivering"]))
         near = parse("a", payload(location=(14.4400, 50.0790)))
         self.assertEqual(self.step(near)[1], ["close"])
         self.assertEqual(self.step(near)[1], [])
         self.assertEqual(self.step(parse("a", payload("delivered")))[1], ["delivered"])
         self.assertEqual(len(self.step()[0]["deliveries"]), 1)
         self.assertEqual(self.followed, [])
-        self.clock += d.DELIVERED_SECONDS
+        self.clock += d.kit.DELIVERED_SECONDS
         self.assertEqual(self.step()[0]["deliveries"], [])
 
     def test_failure_keeps_last_known(self):
-        self.step(d.Wolt.parse("a", payload()))
-        result, _ = self.step(error=d.ServiceError("HTTP 500"))
+        self.step(d.SERVICES["wolt"].parse("a", payload()))
+        result, _ = self.step(error=d.kit.ServiceError("HTTP 500"))
         self.assertEqual((len(result["deliveries"]), result["status"]), (1, {"wolt": "error"}))
-        self.assertEqual(self.step(error=d.AuthError("x"))[0]["status"], {"wolt": "signin"})
+        self.assertEqual(self.step(error=d.kit.AuthError("x"))[0]["status"], {"wolt": "signin"})
         self.assertEqual(self.step()[0]["status"], {"wolt": "signin"})
         self.assertIsNone(self.followed)            # not asked again until a new sign-in
         d.set_connected("wolt", True)
         self.assertEqual(self.step()[0]["status"], {"wolt": "ok"})
 
     def test_second_monitor_uses_cache_without_events(self):
-        self.step(d.Wolt.parse("a", payload("production", mine=False)))
-        self.step(d.Wolt.parse("a", payload()))
+        self.step(d.SERVICES["wolt"].parse("a", payload("production", mine=False)))
+        self.step(d.SERVICES["wolt"].parse("a", payload()))
         with mock.patch.object(d.time, "time", lambda: self.clock + 1), \
-             mock.patch.object(d.Wolt, "poll", side_effect=AssertionError):
+             mock.patch.object(d.SERVICES["wolt"], "poll", side_effect=AssertionError):
             result = d.poll()
         self.assertEqual((len(result["deliveries"]), result["events"]), (1, []))
 
 
 class Tokens(unittest.TestCase):
     def test_rotated_token_is_saved(self):
-        with mock.patch.object(d, "load_secret", lambda s: {"refresh": "old"}), \
-             mock.patch.object(d, "save_secret") as save, \
-             mock.patch.object(d, "request_json", side_effect=[
+        with mock.patch.object(d.kit, "load_secret", lambda s: {"refresh": "old"}), \
+             mock.patch.object(d.kit, "save_secret") as save, \
+             mock.patch.object(d.kit, "request_json", side_effect=[
                  {"access_token": "A", "refresh_token": "new", "expires_in": 1800}, {"orders": []}]):
-            self.assertEqual(d.Wolt().poll([]), [])
+            self.assertEqual(d.SERVICES["wolt"]().poll([]), [])
         self.assertEqual(save.call_args.args[1]["refresh"], "new")
 
 
@@ -108,7 +108,7 @@ class FoodoraParsing(unittest.TestCase):
     LISTED = {"code": "a1-b2", "vendor": {"name": "Pho"}, "status_messages": {"subtitle": "Soon <b>there</b>"}}
 
     def parse(self, **order):
-        return d.Foodora.parse("a1-b2", self.LISTED, order)
+        return d.SERVICES["foodora"].parse("a1-b2", self.LISTED, order)
 
     def test_on_the_way(self):
         item = self.parse(status_flags={"is_active": True, "is_picked_up": True}, eta=16,
@@ -130,7 +130,7 @@ class FoodoraParsing(unittest.TestCase):
 
     def test_card_details(self):
         listed = {**self.LISTED, "delivery": {"time": {"time_range": {"range": "23:50 — 00:05", "lower": ""}}}}
-        item = d.Foodora.parse("a1-b2", listed, {
+        item = d.SERVICES["foodora"].parse("a1-b2", listed, {
             "status_flags": {"is_picked_up": True}, "vendor": {"latitude": 50.0, "longitude": 14.0},
             "courier": {"name": "Jan <b>Novak</b>", "latitude": 50.0, "longitude": 14.01},
             "delivery_address": {"latitude": 50.0, "longitude": 14.04},
@@ -151,9 +151,103 @@ class FoodoraParsing(unittest.TestCase):
         self.assertEqual((item["stage"], item["etaMs"], item["distance"]), ("unknown", None, None))
 
     def test_ended_session_stays_offline(self):
-        with mock.patch.object(d, "load_secret", lambda s: {"access": "t", "expires": 1}), \
-             mock.patch.object(d, "request_json", side_effect=AssertionError), self.assertRaises(d.AuthError):
-            d.Foodora().poll([])
+        with mock.patch.object(d.kit, "load_secret", lambda s: {"access": "t", "expires": 1}), \
+             mock.patch.object(d.kit, "request_json", side_effect=AssertionError), self.assertRaises(d.kit.AuthError):
+            d.SERVICES["foodora"]().poll([])
+
+
+class GlovoParsing(unittest.TestCase):
+    NOW = 1798470000.0
+
+    def parse(self, step="IN_PROGRESS", details=None, eta=None, markers=(), **event):
+        answer = {"step": step, "data": {"eta": eta, "markers": list(markers), "event": {"data": event}}}
+        with mock.patch.object(d.time, "time", lambda: self.NOW):
+            return d.SERVICES["glovo"].parse("7", answer, {"content": {"title": "Taco <b>bar"}}, details or {})
+
+    def test_stages(self):
+        for step, store, courier, stage in (
+                ("IN_PROGRESS", None, None, "accepted"), ("IN_PROGRESS", "PREPARING", None, "preparing"),
+                ("IN_PROGRESS", "READY", "WAITING", "ready"), ("IN_PROGRESS", "READY", "ARRIVING,ON_THE_WAY", "delivering"),
+                ("DELIVERED", "READY", "ARRIVING", "delivered"), ("CANCELED", None, None, "cancelled"), (None, 3, [], "unknown")):
+            self.assertEqual(self.parse(step, partnerStatus=store, courierStatus=courier)["stage"], stage)
+
+    def test_on_the_way(self):
+        spots = [{"type": kind, "latitude": 50.0, "longitude": lon}
+                 for kind, lon in (("PICK_UP", 14.0), ("COURIER", 14.01), ("DROP_OFF", 14.04), ("COURIER", 14.001))]
+        item = self.parse(courierStatus="ON_THE_WAY", estimatedTimeOfArrival="16", eta={"text": "16 minutes left"}, markers=spots,
+                          details={"storeName": "Taco", "code": "AB1", "courier": {"name": "Ana Lopez"},
+                                   "products": [{"name": "Taco", "quantity": 2}]})
+        self.assertEqual((item["title"], item["courier"], item["items"], item["orderNumber"]), ("Taco", "Ana", 2, "AB1"))
+        self.assertEqual((item["etaMs"], item["etaMinMs"]), (int((self.NOW + 960) * 1000), None))
+        self.assertAlmostEqual(item["route"], 0.25, places=2)      # the nearest of the two couriers
+
+    def test_window_and_odd_values(self):
+        start = d.time.strftime("%H:%M", d.time.localtime(self.NOW + 1200))
+        end = d.time.strftime("%H:%M", d.time.localtime(self.NOW + 2400))
+        item = self.parse(partnerStatus="PREPARING", eta={"text": f"{start} - {end}"})
+        self.assertEqual(item["etaMaxMs"] - item["etaMinMs"], 1200000)
+        self.assertNotRegex(item["title"], "[<>]")
+        item = self.parse(eta="soon", markers=[7, {"type": "COURIER", "latitude": "x"}], estimatedTimeOfArrival=[],
+                          details={"products": 3, "courier": "x"})
+        self.assertEqual((item["etaMs"], item["distance"], item["items"]), (None, None, 0))
+
+    def test_poll_renews_and_saves_the_session(self):
+        rows = {"rows": [{"data": {"orderId": 7, "layoutType": "ACTIVE_ORDER"}}, {"data": {"orderId": "../me"}}, 4]}
+        answers = [{"accessToken": "A", "refreshToken": "new"}, rows, {"step": "DELIVERED"}, d.kit.ServiceError("HTTP 500")]
+        with mock.patch.object(d.kit, "load_secret", lambda s: {"refresh": "old"}), \
+             mock.patch.object(d.kit, "save_secret") as save, mock.patch.object(d.kit, "request_json", side_effect=answers) as call:
+            found = d.SERVICES["glovo"]().poll([])
+        self.assertEqual((save.call_args.args[0], save.call_args.args[1]["refresh"]), ("glovo", "new"))
+        self.assertEqual([(i["id"], i["stage"]) for i in found], [("7", "delivered")])
+        self.assertTrue(all(c.args[0].startswith("https://api.glovoapp.com/") for c in call.call_args_list))
+
+
+class Services(unittest.TestCase):
+    """What every file in services/ must offer, and what a bad one must not break."""
+
+    def test_every_service_is_complete(self):
+        import glob
+        files = {os.path.basename(p)[:-3] for p in glob.glob(os.path.join(Files.ROOT, "services", "*.py"))}
+        self.assertEqual(set(d.SERVICES), files)
+        self.assertEqual(set(d.ORDERS) ^ set(d.PARCELS), files)
+        for name, service in d.SERVICES.items():
+            with self.subTest(name):
+                self.assertTrue(all(d.re.fullmatch("#[0-9a-f]{6}", c) for c in service.COLORS))
+                needs = ("DOMAIN", "SIGN_IN", "COOKIE", "poll", "connect") if name in d.ORDERS else ("NUMBER", "PAGE", "look_up", "parse")
+                self.assertEqual([n for n in needs if not hasattr(service, n)], [])
+
+    def test_a_faulty_file_is_left_out(self):
+        folder = tempfile.mkdtemp(dir=TMP)
+        good = "import kit\nclass Service(kit.Parcels):\n    name = 'Good'\n    COLORS = ('#ffffff', '#000000')\n"
+        for name, text in (("good", good), ("syntax", "def"), ("plain", "class Service: pass"), ("empty", ""),
+                           ("colourless", "import kit\nclass Service(kit.Orders):\n    name = 'x'\n")):
+            with open(os.path.join(folder, name + ".py"), "w") as file:
+                file.write(text)
+        with mock.patch.object(sys, "stderr"):
+            self.assertEqual(list(d.load_services(folder)), ["good"])
+
+    def test_a_crash_in_one_service_stays_there(self):
+        for name in ("wolt", "foodora"):
+            d.set_connected(name, True)
+        with mock.patch.object(d.kit, "load_secret", lambda s: {}), \
+             mock.patch.object(d.SERVICES["wolt"], "poll", side_effect=KeyError("x")), \
+             mock.patch.object(d.SERVICES["foodora"], "poll", return_value=[{"id": "1", "stage": "ready"}]):
+            result = d.poll()
+        self.assertEqual((result["status"]["wolt"], result["status"]["foodora"]), ("error", "ok"))
+        self.assertEqual([i["serviceName"] for i in result["deliveries"]], ["Foodora"])
+        for name in ("wolt", "foodora"):
+            d.set_connected(name, False)
+
+    def test_carriers_sharing_a_number(self):
+        def carrier(name, answer):
+            return type(name, (d.kit.Parcels,), {"ID": name, "name": name, "COLORS": ("", ""), "NUMBER": r"\d{12}", "PAGE": "",
+                                                 "look_up": mock.Mock(side_effect=answer)})
+        first, down, second = carrier("a", d.kit.NotFound("x")), carrier("b", d.kit.ServiceError("x")), carrier("c", None)
+        with mock.patch.dict(d.PARCELS, {"a": first, "b": down, "c": second}, clear=True):
+            self.assertEqual(d.track(d.numbers_in("no 123456789012")), 0)
+            self.assertEqual([len(s().parcels) for s in (first, down, second)], [0, 0, 1])
+            d.untrack(d.numbers_in("123456789012")[0][1])
+            self.assertEqual(second().parcels, [])
 
 
 class Events(unittest.TestCase):
@@ -180,43 +274,43 @@ def parcel(*codes, **attributes):
 
 class Parcels(unittest.TestCase):
     def setUp(self):
-        for path in (d.CACHE, d.PARCELS, d.CONNECTED):
+        for path in (d.kit.CACHE, d.kit.PARCELS, d.kit.CONNECTED):
             if os.path.exists(path):
                 os.unlink(path)
 
     def poll(self, answer, at, asked=False):
-        with mock.patch.object(d, "request_json", return_value=answer) as call, mock.patch.object(d.time, "time", lambda: at):
+        with mock.patch.object(d.kit, "request_json", return_value=answer) as call, mock.patch.object(d.time, "time", lambda: at):
             result = d.poll(asked)
         return result, [e["type"] for e in result["events"]], call.call_count
 
     def test_life_of_a_parcel(self):
-        with mock.patch.object(d, "request_json", return_value=parcel("-M")):
-            self.assertEqual(d.track({"DR1234567890E": "Shop"}), 0)
+        with mock.patch.object(d.kit, "request_json", return_value=parcel("-M")):
+            self.assertEqual(d.track(d.numbers_in("Shop\tDR1234567890E")), 0)
         now = 1798470000.0      # 2026-12-28
         result, events, _ = self.poll(parcel("-M"), now)
         self.assertEqual((result["deliveries"][0]["stage"], events, result["pollSeconds"]), ("registered", [], 1800))
         self.assertEqual(self.poll(parcel("-M", "21"), now + 100)[2], 0)              # not asked again yet
         self.assertEqual(self.poll(parcel("-M", "21", "43"), now + 200, True)[1], ["parcel.transit"])
-        os.unlink(d.CACHE)                                                             # a restart loses the cache
+        os.unlink(d.kit.CACHE)                                                             # a restart loses the cache
         result, events, _ = self.poll(parcel("-M", "21", "82", ulozeniDo="2027-01-04"), now + 300)
         self.assertEqual(events, ["parcel.pickup"])
         self.assertEqual((result["deliveries"][0]["until"], result["deliveries"][0]["place"]), ("2027-01-04", "Depo"))
         result, events, _ = self.poll(parcel("-M", "21", "82", "91", "BG1"), now + 9000)
         self.assertEqual((events, len(result["deliveries"])), (["parcel.delivered"], 1))
         self.poll(parcel("-M", "21", "82", "91", "BG1"), now + 99000)
-        self.assertEqual(d.Balikovna().parcels, [])
+        self.assertEqual(d.SERVICES["balikovna"]().parcels, [])
 
     def test_unknown_number_and_odd_answers(self):
         for number, answer in (("DR1234567890E", parcel("-3")), ("Z1234567890", {"error": "notFound"})):
-            with mock.patch.object(d, "request_json", return_value=answer):
-                self.assertEqual(d.track({number: ""}), 1)
-        self.assertEqual(d.Balikovna().parcels + d.Zasilkovna().parcels, [])
-        item = d.Balikovna.parse({"attributes": None, "states": {"state": [{"id": 7, "date": 3, "text": None}, 5]}})
+            with mock.patch.object(d.kit, "request_json", return_value=answer):
+                self.assertEqual(d.track(d.numbers_in(number)), 1)
+        self.assertEqual(d.SERVICES["balikovna"]().parcels + d.SERVICES["zasilkovna"]().parcels, [])
+        item = d.SERVICES["balikovna"].parse({"attributes": None, "states": {"state": [{"id": 7, "date": 3, "text": None}, 5]}})
         self.assertEqual((item["stage"], item["history"]), ("unknown", []))
-        self.assertNotRegex(str(d.Balikovna.parse(parcel("21")[0])), "[<>]")
+        self.assertNotRegex(str(d.SERVICES["balikovna"].parse(parcel("21")[0])), "[<>]")
         for answer in ({}, [], [{"id": "other"}], None, {"item": {"barcode": "9999999999"}}):
-            for tracker, number in ((d.Balikovna, "DR1234567890E"), (d.Zasilkovna, "Z1234567890")):
-                with mock.patch.object(d, "request_json", return_value=answer), self.assertRaises(d.ServiceError):
+            for tracker, number in ((d.SERVICES["balikovna"], "DR1234567890E"), (d.SERVICES["zasilkovna"], "Z1234567890")):
+                with mock.patch.object(d.kit, "request_json", return_value=answer), self.assertRaises(d.kit.ServiceError):
                     tracker.look_up(number)
 
     def test_zasilkovna(self):
@@ -224,23 +318,24 @@ class Parcels(unittest.TestCase):
             return {"item": {"barcode": "1234567890", "packetStatusId": status, "packetStatus": "Odd <b>one", "sender": "Shop s.r.o.",
                              "branchAddress": "Z-BOX 5", "storedUntil": "2027-01-04 23:59:59", "recipientName": "Nobody Else",
                              "trackingDetails": [{"text": t, "time": f"2026-12-{20 + i} 08:00:00"} for i, t in enumerate(texts)]}}
-        with mock.patch.object(d, "request_json", return_value=packet("1", "a")):
-            self.assertEqual(d.track({"Z1234567890": ""}), 0)
+        with mock.patch.object(d.kit, "request_json", return_value=packet("1", "a")):
+            self.assertEqual(d.track(d.numbers_in("Z1234567890")), 0)
         now = 1798470000.0
         self.poll(packet("31", "a"), now)
         result, events, _ = self.poll(packet("2", "a", 'to <a href="https://example.invalid">123</a> &amp; on'), now + 9000)
         item = result["deliveries"][0]
         self.assertEqual((events, item["title"], item["until"], item["place"]), (["parcel.pickup"], "Shop s.r.o.", "2027-01-04", "Z-BOX 5"))
         self.assertEqual(item["history"][-1], {"date": "2026-12-21", "text": "to 123 & on", "place": ""})
-        self.assertNotIn("Nobody", open(d.CACHE).read() + open(d.PARCELS).read())
-        self.assertEqual(d.Zasilkovna.parse(packet("77")["item"])["note"], "Odd ‹b›one")
+        self.assertNotIn("Nobody", open(d.kit.CACHE).read() + open(d.kit.PARCELS).read())
+        self.assertEqual(d.SERVICES["zasilkovna"].parse(packet("77")["item"])["note"], "Odd ‹b›one")
         self.assertEqual(self.poll(packet("3", "a", "b"), now + 18000)[1], ["parcel.delivered"])
-        with mock.patch.object(d, "request_json", side_effect=d.NotFound("HTTP 404")), mock.patch.object(d.time, "time", lambda: now + 27000):
+        with mock.patch.object(d.kit, "request_json", side_effect=d.kit.NotFound("HTTP 404")), mock.patch.object(d.time, "time", lambda: now + 27000):
             d.poll()
-        self.assertEqual(d.Zasilkovna().parcels, [])
+        self.assertEqual(d.SERVICES["zasilkovna"]().parcels, [])
 
     def test_numbers_in_copied_text(self):
-        find = d.numbers_in
+        def find(text):
+            return {owners[0][1]: name for name, owners in d.numbers_in(text)}
         self.assertEqual(find("DR1234567890E"), {"DR1234567890E": ""})
         self.assertEqual(find("https://www.balikovna.cz/en/trace-package/-/balik/DR1234567890E"), {"DR1234567890E": ""})
         self.assertEqual(find("https://tracking.packeta.com/en/Z1234567890"), {"Z1234567890": ""})
@@ -275,14 +370,17 @@ class SignIn(unittest.TestCase):
     30 seconds until it is closed properly.
     """
 
-    def run_site(self, cookie, seconds):
+    def run_site(self, cookie, seconds, stored=None):
         import http.server, threading
         class Site(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 self.send_response(200)
                 if cookie:
                     self.send_header("Set-Cookie", f"tok={cookie}; Max-Age=3600")
+                self.send_header("Content-Type", "text/html")
                 self.end_headers()
+                if stored and self.path == "/":
+                    self.wfile.write(f"<script>localStorage.refresh = '{stored}'</script>".encode())
             def log_message(self, *args): pass
         server = http.server.HTTPServer(("127.0.0.1", 0), Site)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -291,14 +389,15 @@ class SignIn(unittest.TestCase):
         with open(hidden, "w") as file:
             file.write('#!/bin/bash\nexec google-chrome-stable --headless=new "$@"\n')
         os.chmod(hidden, 0o755)
-        site = type("Site", (), {"DOMAIN": "127.0.0.1", "SIGN_IN": f"http://127.0.0.1:{server.server_port}/",
-                                 "COOKIE": "tok", "KEEP_PROFILE": False, "usable": staticmethod(lambda t: t == "good")})
-        os.makedirs(d.RUN_DIR, exist_ok=True)
-        with mock.patch.object(d, "BROWSERS", (hidden,)), mock.patch.object(d, "SIGN_IN_SECONDS", seconds):
+        address = f"http://127.0.0.1:{server.server_port}/"
+        site = type("Site", (d.kit.Orders,), {"DOMAIN": "127.0.0.1", "SIGN_IN": address, "COOKIE": "tok",
+                                 "STORAGE": (address + "robots.txt", "refresh") if stored else None, "usable": staticmethod(lambda t: t == "good")})
+        os.makedirs(d.kit.RUN_DIR, exist_ok=True)
+        with mock.patch.object(d.kit, "BROWSERS", (hidden,)), mock.patch.object(d.kit, "SIGN_IN_SECONDS", seconds):
             try:
-                return d.sign_in(site)
+                return d.kit.sign_in(site)
             finally:
-                self.assertEqual([n for n in os.listdir(d.RUN_DIR) if n.startswith("sign-in-")], [])
+                self.assertEqual([n for n in os.listdir(d.kit.RUN_DIR) if n.startswith("sign-in-")], [])
 
     @unittest.skipUnless(d.shutil.which("google-chrome-stable"), "needs Chrome")
     def test_reads_session_and_cleans_up(self):
@@ -310,8 +409,12 @@ class SignIn(unittest.TestCase):
         self.run_site("good", 90)
         self.assertLess(d.time.monotonic() - started, 55)
 
+    @unittest.skipUnless(d.shutil.which("google-chrome-stable"), "needs Chrome")
+    def test_reads_local_storage(self):
+        self.assertEqual(self.run_site("visitor", 55, stored="good"), "good")
+
     def test_gives_up_without_sign_in(self):
-        with self.assertRaises(d.AuthError):
+        with self.assertRaises(d.kit.AuthError):
             self.run_site("visitor", 55)
 
 
