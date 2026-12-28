@@ -5,7 +5,7 @@ Follow your food orders and parcels from the Omarchy bar: when they arrive, how 
 ![A food order on its way, and a parcel in transit](preview.png)
 
 > **A fork of [Glovo Tracker](https://github.com/Carloj005/omarchy-glovo-tracker) by [Carloj005](https://github.com/Carloj005).**
-> The idea and the look of the popup come from there. The code was rewritten to follow several services at once, so **Glovo itself is not supported here**: for Glovo, use the original.
+> The idea and the look of the popup come from there. The code was rewritten to follow several services at once, each in a file of its own. If you only use Glovo, the original does more for it, such as following an order from phone notifications.
 
 ## Services
 
@@ -13,8 +13,11 @@ Follow your food orders and parcels from the Omarchy bar: when they arrive, how 
 |---|---|---|
 | Wolt | Food orders | Sign in, in a browser window |
 | Foodora (Czechia) | Food orders | Sign in, in a browser window |
+| Glovo (not yet tried with a real order) | Food orders | Sign in, in a browser window |
 | Balíkovna / Czech Post | Parcels | Parcel number, no account |
 | Zásilkovna / Packeta | Parcels | Parcel number, no account |
+
+Yours is missing? [Adding one](CONTRIBUTING.md#add-a-service) takes a single Python file.
 
 ## Features
 
@@ -33,8 +36,8 @@ omarchy plugin add https://github.com/Sperum/omarchy-deliveries --enable
 ### Dependencies
 
 - Python 3 (standard library only)
-- `secret-tool` (libsecret) and a desktop keyring, for Wolt and Foodora
-- Google Chrome, Chromium, Brave, Vivaldi or Edge, to sign in to Wolt and Foodora
+- `secret-tool` (libsecret) and a desktop keyring, for Wolt, Foodora and Glovo
+- Google Chrome, Chromium, Brave, Vivaldi or Edge, to sign in to them
 - `wl-paste` (wl-clipboard), to add a copied parcel number
 
 No administrator rights are needed.
@@ -47,7 +50,7 @@ No administrator rights are needed.
 | Check again now | Right-click or middle-click the icon |
 | Services and parcels | Gear icon in the card |
 
-**Wolt and Foodora**: open the gear and click **Connect**. A separate browser window opens; sign in there. It closes by itself once the session is saved, which can take up to about 30 seconds.
+**Wolt, Foodora and Glovo**: open the gear and click **Connect**. A separate browser window opens; sign in there. It closes by itself once the session is saved, which can take up to about 30 seconds.
 
 **Parcels**: copy a number (`DR1234567890E`, `Z1234567890`) or a tracking link, open the gear and click **Add copied number**. The carrier is recognised from the number. A delivered parcel leaves the list after a day or two.
 
@@ -84,13 +87,14 @@ Nothing is contacted until you connect a service or add a parcel. After that, ea
 |---|---|---|
 | Wolt | `wolt.com` subdomains | Every 2 minutes; every 30 seconds with an order in progress, 15 with a courier on the way |
 | Foodora | `cz.fd-api.com`, and `www.foodora.cz` to sign in and renew the session | The same |
+| Glovo | `api.glovoapp.com`, and `glovoapp.com` to sign in | The same |
 | Balíkovna | `b2c.cpost.cz` | Every 30 minutes |
 | Zásilkovna | `tracking.packeta.com` | Every 30 minutes |
 
 Turning `autoRefresh` off stops the background checks; the card still refreshes when you open it.
 
 - Sessions are kept in the desktop keyring. They are never printed, logged or put on a command line.
-- The sign-in window uses its own browser profile, never your everyday one. Foodora's is kept so the session can be renewed; Wolt's is deleted.
+- The sign-in window uses its own browser profile, never your everyday one. Foodora's is kept so the session can be renewed; the others are deleted.
 - Parcel numbers are kept in `~/.local/state/omarchy/deliveries-parcels.json`, readable only by you.
 - The plugin sends no statistics, and nothing to its author.
 - Text from the services is shown as plain text and limited in length.
@@ -100,7 +104,7 @@ Turning `autoRefresh` off stops the background checks; the card still refreshes 
 - **Not affiliated** with Wolt, Foodora, Czech Post, Packeta or Glovo. Their names belong to their owners.
 - The plugin uses the services behind their own websites, which are not documented for this use. They can change or stop working without notice, and their terms of use apply to you.
 - Foodora works for Czechia only.
-- Following a real courier has been seen working with Foodora. A live Wolt order and a real Zásilkovna parcel have not been tried yet: [reports are welcome](https://github.com/Sperum/omarchy-deliveries/issues).
+- Following a real courier has been seen working with Foodora. A live Wolt order, a real Zásilkovna parcel and anything on Glovo have not been tried yet: [reports are welcome](https://github.com/Sperum/omarchy-deliveries/issues).
 - Zásilkovna does not say when a parcel is out for delivery. Balíkovna writes its history in English or Czech only.
 
 ## Remove
@@ -111,6 +115,7 @@ Disconnect first, so the sessions leave the keyring:
 cd ~/.config/omarchy/plugins/io.github.sperum.deliveries
 bin/deliveries disconnect wolt
 bin/deliveries disconnect foodora
+bin/deliveries disconnect glovo
 omarchy plugin remove io.github.sperum.deliveries
 rm -rf ~/.local/state/omarchy/deliveries-browser ~/.local/state/omarchy/deliveries-{connected,parcels}.json
 ```
@@ -122,6 +127,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the tests, and for adding a service o
 ## Credits
 
 - [Glovo Tracker](https://github.com/Carloj005/omarchy-glovo-tracker) by Carloj005, the project this one is forked from.
+- [ha-glovo](https://github.com/ClusterM/ha-glovo) by ClusterM, whose notes explain Glovo's answers. No code was taken from it.
 - [universal-parcel-scraper](https://github.com/plhery/universal-parcel-scraper) and [ha-ceska-posta](https://github.com/ha-parcel-integrations/ha-ceska-posta), whose notes explain the carriers' status codes.
 
 ## License
