@@ -83,32 +83,45 @@ def numbers_in(text):
     return list(unique.values())[:kit.Parcels.MAX]
 
 
+def owner_of(owners):
+    """The (service, number) whose carrier knows the parcel, or None.
+
+    Numbers are used again after a while: a carrier for which the parcel is
+    over only counts when no other has it on its way.
+    """
+    over = failure = None
+    for service, number in owners:
+        try:
+            if PARCELS[service].parse(PARCELS[service].look_up(number)).get("stage") not in kit.ENDED:
+                return service, number
+            over = over or (service, number)
+        except kit.NotFound:
+            pass
+        except kit.ServiceError as error:      # another carrier may still know it
+            failure = error
+    if failure and not over:
+        raise failure
+    return over
+
+
 def track(wanted):
     """Follow these parcels; returns how many no carrier knows."""
     unknown = 0
     for name, owners in wanted:
-        failure = None
-        for service, number in owners:
-            carrier = PARCELS[service]()
-            old = next((p for p in carrier.parcels if p["id"] == number), None)
-            if old:
-                old["name"] = name or old.get("name", "")
-            else:
-                try:
-                    carrier.look_up(number)
-                except kit.NotFound:
-                    continue
-                except kit.ServiceError as error:      # another carrier may still know it
-                    failure = error
-                    continue
-                carrier.parcels = carrier.parcels[-(carrier.MAX - 1):] + [{"id": number, "name": name}]
-            carrier.save()
-            set_connected(service, True)
-            break
-        else:
-            if failure:
-                raise failure
+        followed = [(s, n) for s, n in owners if any(p["id"] == n for p in PARCELS[s]().parcels)]
+        owner = followed[0] if followed else owner_of(owners)
+        if not owner:
             unknown += 1
+            continue
+        service, number = owner
+        carrier = PARCELS[service]()
+        if followed:
+            parcel = next(p for p in carrier.parcels if p["id"] == number)
+            parcel["name"] = name or parcel.get("name", "")
+        else:
+            carrier.parcels = carrier.parcels[-(carrier.MAX - 1):] + [{"id": number, "name": name}]
+        carrier.save()
+        set_connected(service, True)
     return unknown
 
 

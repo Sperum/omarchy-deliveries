@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.0 – 2026-12-28
+
+- Follows parcels from GLS, One by Allegro (formerly WE|DO) and AliExpress (Cainiao), by number and without an account.
+- When several carriers know the same number, the one still bringing the parcel is chosen.
+
 ## 1.5.0 – 2026-12-28
 
 - Follows Glovo orders. Written from what two open source projects describe, and not yet tried with a real order.
