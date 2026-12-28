@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "io.github.sperum.deliveries",
   "name": "Deliveries",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "author": "Sperum",
   "license": "MIT",
-  "description": "Follows deliveries in progress: stage, arrival time and courier distance. Supports Wolt, Foodora (Czechia), Glovo, and parcels from Balíkovna / Czech Post and Zásilkovna / Packeta.",
+  "description": "Follows deliveries in progress: stage, arrival time and courier distance. Supports Wolt, Foodora (Czechia), Glovo, and parcels from Balíkovna / Czech Post, Zásilkovna / Packeta, GLS, One by Allegro and AliExpress (Cainiao).",
   "kinds": [
     "bar-widget"
   ],

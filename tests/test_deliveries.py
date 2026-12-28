@@ -241,7 +241,7 @@ class Services(unittest.TestCase):
     def test_carriers_sharing_a_number(self):
         def carrier(name, answer):
             return type(name, (d.kit.Parcels,), {"ID": name, "name": name, "COLORS": ("", ""), "NUMBER": r"\d{12}", "PAGE": "",
-                                                 "look_up": mock.Mock(side_effect=answer)})
+                                                 "look_up": mock.Mock(side_effect=answer), "parse": lambda _answer: {}})
         first, down, second = carrier("a", d.kit.NotFound("x")), carrier("b", d.kit.ServiceError("x")), carrier("c", None)
         with mock.patch.dict(d.PARCELS, {"a": first, "b": down, "c": second}, clear=True):
             self.assertEqual(d.track(d.numbers_in("no 123456789012")), 0)
@@ -332,6 +332,77 @@ class Parcels(unittest.TestCase):
         with mock.patch.object(d.kit, "request_json", side_effect=d.kit.NotFound("HTTP 404")), mock.patch.object(d.time, "time", lambda: now + 27000):
             d.poll()
         self.assertEqual(d.SERVICES["zasilkovna"]().parcels, [])
+
+    def test_gls(self):
+        gls = d.SERVICES["gls"]
+        def answer(status, **more):
+            return {"tuStatus": [{"tuNo": "5012345678", "date": "2026-12-28", "progressBar": {"statusInfo": status, "statusText": "Odd <b>one</b> &amp; on", **more}}]}
+        for status, stage in (("PREADVICE", "registered"), ("INWAREHOUSE", "transit"), ("INDELIVERY", "out"), ("DELIVEREDPS", "pickup"),
+                              ("DELIVERED", "delivered"), ("NOTDELIVERED", "attention"), ("NEW", "unknown")):
+            with mock.patch.object(d.kit, "request_json", return_value=answer(status)):
+                item = gls.parse(gls.look_up("5012345678"))
+            self.assertEqual((item["stage"], item["changed"]), (stage, "2026-12-28"))
+            self.assertEqual(item["note"], "Odd one & on" if stage in ("attention", "unknown") else "")
+        self.assertEqual(gls.parse(answer("INTRANSIT", retourFlag=True)["tuStatus"][0])["stage"], "returned")
+
+    def test_one_by_allegro(self):
+        one = d.SERVICES["onebyallegro"]
+        for sentence, stage in (("Parcel has been prepared by the sender", "registered"), ("Parcel has been picked up by the courier", "transit"),
+                                ("Parcel has been accepted at the branch", "transit"), ("Parcel has been released for delivery", "out"),
+                                ("Parcel is awaiting pick-up", "pickup"), ("Parcel has been delivered", "delivered"),
+                                ("Time for parcel pick-up has expired", "attention"), ("Destination pick-up point is not available", "attention"),
+                                ("Parcel has not been delivered and has returned to the delivery center", "attention"),
+                                ("Uncollected parcel returned back to the sender", "returned"), ("Something new", None)):
+            self.assertEqual(one.stage(sentence), stage, sentence)
+        scans = [{"eventTimestamp": "2026-12-28T12:00:00Z", "description": "Something <i>new"},
+                 {"eventTimestamp": "2026-12-27T12:00:00.005Z", "description": "Parcel has been released for delivery"}, 5, {"description": 3}]
+        item = one.parse({"status": scans})
+        self.assertEqual((item["stage"], item["changed"], [h["text"] for h in item["history"]]),
+                         ("out", "2026-12-28", ["Parcel has been released for delivery", "Something ‹i›new"]))
+        with mock.patch.object(d.kit, "request_json", return_value={"status": []}), self.assertRaises(d.kit.NotFound):
+            one.look_up("1AM00000000")
+
+    def test_aliexpress(self):
+        ali = d.SERVICES["aliexpress"]
+        for code, stage in (("GWMS_ACCEPT", "registered"), ("LH_DEPART", "transit"), ("CC_IM_FAILURE", "attention"), ("GTMS_DO_DEPART", "out"),
+                            ("GTMS_STA_SIGNED", "pickup"), ("GTMS_STA_SIGN_FAILURE", "attention"), ("GTMS_SIGNED", "delivered"), ("ODD", None), (None, None)):
+            self.assertEqual(ali.stage(code), stage, code)
+        at = 1798459200000      # 2026-12-28, 12:00 UTC
+        parcel = {"mailNo": "LP00123456789", "globalEtaInfo": {"deliveryMaxTime": at + 3 * 86400000}, "detailList": [
+            {"actionCode": "LH_ARRIVE", "time": at, "standerdDesc": "Arrived"}, {"actionCode": "LH_DEPART", "time": at - 86400000, "desc": "Left"}, 5]}
+        with mock.patch.object(d.kit, "request_json", return_value={"module": [parcel]}):
+            item = ali.parse(ali.look_up("LP00123456789"))
+        self.assertEqual((item["stage"], item["changed"], item["expected"]["date"]), ("transit", "2026-12-28", "2026-12-31"))
+        self.assertEqual([h["text"] for h in item["history"]], ["Left", "Arrived"])
+        with mock.patch.object(d.kit, "request_json", return_value={"module": [{**parcel, "detailList": []}]}), self.assertRaises(d.kit.NotFound):
+            ali.look_up("LP00123456789")
+
+    def test_new_carriers_refuse_odd_answers(self):
+        for service, number in (("gls", "5012345678"), ("onebyallegro", "1AM00000000"), ("aliexpress", "LP00123456789")):
+            for answer in ({}, [], None, {"tuStatus": [{"tuNo": "other"}]}, {"module": [{"mailNo": "other"}]}, {"status": "x"}):
+                with mock.patch.object(d.kit, "request_json", return_value=answer), self.assertRaises(d.kit.ServiceError):
+                    d.SERVICES[service].look_up(number)
+
+    def test_a_number_used_again_goes_to_the_carrier_still_bringing_it(self):
+        def carrier(stage):
+            return mock.Mock(look_up=mock.Mock(return_value={}), parse=mock.Mock(return_value={"stage": stage}))
+        failing = mock.Mock(look_up=mock.Mock(side_effect=d.kit.ServiceError("down")))
+        owners = [("a", "1"), ("b", "1")]
+        for a, b, owner in ((carrier("delivered"), carrier("transit"), "b"), (carrier("delivered"), failing, "a"), (failing, carrier("transit"), "b")):
+            with mock.patch.dict(d.PARCELS, {"a": a, "b": b}):
+                self.assertEqual(d.owner_of(owners), (owner, "1"))
+        with mock.patch.dict(d.PARCELS, {"a": failing, "b": failing}), self.assertRaises(d.kit.ServiceError):
+            d.owner_of(owners)
+
+    def test_carriers_sharing_a_format(self):
+        def services(text):
+            return [sorted(s for s, _ in owners) for _, owners in d.numbers_in(text)]
+        self.assertEqual(services("5012345678"), [["gls", "zasilkovna"]])
+        self.assertEqual(services("05012345678"), [["gls"]])
+        self.assertEqual(services("https://gls-group.eu/CZ/en/parcel-tracking?match=5012345678"), [["gls"]])
+        self.assertEqual(services("RR123456789CZ"), [["balikovna"]])
+        self.assertEqual(services("RR123456789CN"), [["aliexpress", "balikovna"]])
+        self.assertEqual(services("LP00123456789012 and 1AM00000000"), [["aliexpress"], ["onebyallegro"]])
 
     def test_numbers_in_copied_text(self):
         def find(text):

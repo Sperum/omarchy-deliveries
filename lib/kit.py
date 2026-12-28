@@ -22,7 +22,7 @@ import urllib.request
 from datetime import datetime, timedelta
 
 APP = "omarchy-deliveries"
-AGENT = "omarchy-deliveries/1.5"
+AGENT = "omarchy-deliveries/1.6"
 MAX_BYTES = 2 * 1024 * 1024
 MAX_ORDERS = 5
 CACHE_SECONDS = 8          # one bar per monitor asks; only the first goes online
@@ -435,6 +435,12 @@ def day(value):
     """The date at the start of a value, or nothing."""
     match = re.match(r"\d{4}-\d\d-\d\d(?!\d)", value) if isinstance(value, str) else None
     return match[0] if match else ""
+
+
+def local_day(value):
+    """The date here at a moment: milliseconds, or an ISO time with its offset."""
+    moment = epoch_ms(value)
+    return time.strftime("%Y-%m-%d", time.localtime(moment / 1000)) if moment else ""
 
 
 def language():
