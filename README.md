@@ -1,87 +1,129 @@
-# Glovo Tracker for Omarchy
+# Deliveries for Omarchy
 
-Track your live Glovo delivery orders directly from the Omarchy status bar with an ETA pill, phone-style delivery popup, route map, desktop notifications, and progressive stage chimes.
+Follow your food orders and parcels from the Omarchy bar: when they arrive, how far away the courier is, and which step they have reached.
 
-![Glovo Tracker preview](preview.png)
+![A food order on its way, and a parcel in transit](preview.png)
+
+> **A fork of [Glovo Tracker](https://github.com/Carloj005/omarchy-glovo-tracker) by [Carloj005](https://github.com/Carloj005).**
+> The idea and the look of the popup come from there. The code was rewritten to follow several services at once, so **Glovo itself is not supported here**: for Glovo, use the original.
+
+## Services
+
+| Service | What it follows | How it connects |
+|---|---|---|
+| Wolt | Food orders | Sign in, in a browser window |
+| Foodora (Czechia) | Food orders | Sign in, in a browser window |
+| Balíkovna / Czech Post | Parcels | Parcel number, no account |
+| Zásilkovna / Packeta | Parcels | Parcel number, no account |
 
 ## Features
 
-- **Status bar pill**: displays the active order icon and live ETA countdown (or optional hide-when-idle mode).
-- **Phone-style delivery popup**: shows order stage timeline (`confirmed` → `preparing` → `pickup` → `delivering` → `arriving` → `delivered`), delivery ETA window, store & courier messages, order items, and an animated route map.
-- **Standalone PC browser session (no phone required)**: sign in once to Glovo in a dedicated local Chromium profile, then sync active orders automatically at a configurable interval (off by default until enabled in Settings).
-- **Optional Flux phone sync & manual API token**: reads local Glovo notifications forwarded by `fluxd`, or queries `https://api.glovoapp.com` directly with a saved bearer token, or watches a local JSON bridge file at `~/.local/state/omarchy/glovo-tracker/order.json`.
-- **Progressive food-themed notification chimes**: warm ascending `.oga` tones that rise with each delivery stage, a celebratory resolution chime on delivery, and a soft descending tone if cancelled.
-- **Built-in Demo mode**: preview all delivery stages and sounds directly from Settings without placing an order.
-- **Live translations**: supports English (`en`) and Italian (`it`) via `Commons.Translations` without restarting the shell.
+- **Bar**: minutes left, in the service's own colour.
+- **Food orders**: arrival window, step, courier and distance when the service gives them, a sketch of the route, and the items.
+- **Parcels**: current step, history, pickup point and last day to collect it.
+- **Notifications** at each step, when a courier is close, and when an arrival time moves by 5 minutes or more.
+- **Languages**: English, French and Czech, following the language picked in Omarchy.
 
 ## Install
 
 ```bash
-omarchy plugin add https://github.com/Carloj005/omarchy-glovo-tracker --enable
+omarchy plugin add https://github.com/Sperum/omarchy-deliveries --enable
 ```
 
-## Remove
+### Dependencies
 
-```bash
-omarchy plugin remove io.github.carloj005.glovo-tracker
-```
+- Python 3 (standard library only)
+- `secret-tool` (libsecret) and a desktop keyring, for Wolt and Foodora
+- Google Chrome, Chromium, Brave, Vivaldi or Edge, to sign in to Wolt and Foodora
+- `wl-paste` (wl-clipboard), to add a copied parcel number
 
-To also delete locally saved session, auth token, and browser profile data:
+No administrator rights are needed.
 
-```bash
-rm -rf ~/.local/state/omarchy/glovo-tracker
-```
-
-## External Dependencies
-
-All required tools run with normal user permissions; no privilege elevation is required.
-
-- **Node.js 22+ (`node`)**: runs `bin/glovo-session.cjs` using built-in `fetch` and anonymous pipe IPC (no npm packages required).
-- **Chromium (`chromium`)**: required only for the optional standalone PC browser login and headless background sync (communicates over private anonymous pipes via `--remote-debugging-pipe`, with no TCP ports opened).
-- **`paplay`** (PulseAudio / PipeWire): plays the bundled `.oga` stage notification chimes.
-- **`omarchy-notification-send`**: ships with Omarchy for desktop notifications.
-- **Flux (`fluxd`)** *(optional)*: only needed if you enable phone notification sync.
-
-## Usage
+## Use
 
 | Action | How |
 |---|---|
-| Open / close popup | Left-click the bar icon |
-| Refresh order (or advance step in Demo mode) | Middle-click the bar icon |
-| Send current status notification | Right-click the bar icon |
-| Open Settings, Demo Mode, or Sound Preview | Click the gear icon inside the popup |
+| Open or close the card | Left-click the icon |
+| Check again now | Right-click or middle-click the icon |
+| Services and parcels | Gear icon in the card |
 
-### IPC Commands
+**Wolt and Foodora**: open the gear and click **Connect**. A separate browser window opens; sign in there. It closes by itself once the session is saved, which can take up to about 30 seconds.
 
-```bash
-omarchy-shell io.github.carloj005.glovo-tracker toggle
-omarchy-shell io.github.carloj005.glovo-tracker refresh
-omarchy-shell io.github.carloj005.glovo-tracker login
-omarchy-shell io.github.carloj005.glovo-tracker sync
-omarchy-shell io.github.carloj005.glovo-tracker logout
-omarchy-shell io.github.carloj005.glovo-tracker startDemo
-omarchy-shell io.github.carloj005.glovo-tracker nextDemoStep
-omarchy-shell io.github.carloj005.glovo-tracker stopDemo
-omarchy-shell io.github.carloj005.glovo-tracker testSound sequence
-```
+**Parcels**: copy a number (`DR1234567890E`, `Z1234567890`) or a tracking link, open the gear and click **Add copied number**. The carrier is recognised from the number. A delivered parcel leaves the list after a day or two.
 
-## Privacy & Security
+### Settings
 
-- **Explicit network endpoints**: network requests are restricted to `https://glovoapp.com` and `https://api.glovoapp.com` with strict timeouts and response-size caps (`256 KiB`).
-- **No local TCP debugging ports**: headless browser sync communicates with Chromium strictly via inherited anonymous pipes (`--remote-debugging-pipe`), never opening a loopback or network TCP listener.
-- **No tokens in process arguments**: credentials are delivered over `stdin` when saved and read directly from the `0600` `auth.json` file during API requests, never passed via command-line arguments (`/proc/<pid>/cmdline`).
-- **Preemptive sign out**: signing out immediately cancels active sync/polling, preempts any in-flight `glovo-session.cjs` lock holder, disables background sync/polling, and removes the saved profile and token (surfacing an explicit UI error if sign out fails).
-- **Opt-in background sync**: both automatic browser session sync (`browserSyncEnabled`) and API polling (`autoRefreshEnabled`) are disabled by default and clearly disclosed in Settings.
-- **Owner-only atomic local state**: credentials, session state, and the isolated Chromium profile live in `~/.local/state/omarchy/glovo-tracker/` (`0700` directory, atomic `0600` files created with `O_EXCL`).
-- **Untrusted input hardening**: all external text is neutralized against HTML/QML markup and rendered through `Text.PlainText` (`PlainText.qml`).
-
-## Tests
+| Setting | Default | |
+|---|---|---|
+| `autoRefresh` | on | Check connected services in the background |
+| `notifications` | on | Notify at each step |
+| `timeNotifications` | on | Notify when the arrival time changes |
+| `hideWhenIdle` | off | Hide the icon when nothing is on its way |
 
 ```bash
-node tests/test_model.js
-omarchy plugin validate .
+omarchy bar set io.github.sperum.deliveries hideWhenIdle true --json
 ```
+
+### Command line
+
+From the plugin folder, `~/.config/omarchy/plugins/io.github.sperum.deliveries`:
+
+```bash
+bin/deliveries poll                               # deliveries in progress, as JSON
+bin/deliveries track DR1234567890E "Book shop"    # follow a parcel, with a name
+bin/deliveries untrack DR1234567890E
+bin/deliveries connect foodora
+bin/deliveries disconnect foodora
+```
+
+## Network and privacy
+
+Nothing is contacted until you connect a service or add a parcel. After that, each service is asked only about your own deliveries:
+
+| Service | Hosts | How often |
+|---|---|---|
+| Wolt | `wolt.com` subdomains | Every 2 minutes; every 30 seconds with an order in progress, 15 with a courier on the way |
+| Foodora | `cz.fd-api.com`, and `www.foodora.cz` to sign in and renew the session | The same |
+| Balíkovna | `b2c.cpost.cz` | Every 30 minutes |
+| Zásilkovna | `tracking.packeta.com` | Every 30 minutes |
+
+Turning `autoRefresh` off stops the background checks; the card still refreshes when you open it.
+
+- Sessions are kept in the desktop keyring. They are never printed, logged or put on a command line.
+- The sign-in window uses its own browser profile, never your everyday one. Foodora's is kept so the session can be renewed; Wolt's is deleted.
+- Parcel numbers are kept in `~/.local/state/omarchy/deliveries-parcels.json`, readable only by you.
+- The plugin sends no statistics, and nothing to its author.
+- Text from the services is shown as plain text and limited in length.
+
+## Limits
+
+- **Not affiliated** with Wolt, Foodora, Czech Post, Packeta or Glovo. Their names belong to their owners.
+- The plugin uses the services behind their own websites, which are not documented for this use. They can change or stop working without notice, and their terms of use apply to you.
+- Foodora works for Czechia only.
+- Following a real courier has been seen working with Foodora. A live Wolt order and a real Zásilkovna parcel have not been tried yet: [reports are welcome](https://github.com/Sperum/omarchy-deliveries/issues).
+- Zásilkovna does not say when a parcel is out for delivery. Balíkovna writes its history in English or Czech only.
+
+## Remove
+
+Disconnect first, so the sessions leave the keyring:
+
+```bash
+cd ~/.config/omarchy/plugins/io.github.sperum.deliveries
+bin/deliveries disconnect wolt
+bin/deliveries disconnect foodora
+omarchy plugin remove io.github.sperum.deliveries
+rm -rf ~/.local/state/omarchy/deliveries-browser ~/.local/state/omarchy/deliveries-{connected,parcels}.json
+```
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the tests, and for adding a service or a language. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+## Credits
+
+- [Glovo Tracker](https://github.com/Carloj005/omarchy-glovo-tracker) by Carloj005, the project this one is forked from.
+- [universal-parcel-scraper](https://github.com/plhery/universal-parcel-scraper) and [ha-ceska-posta](https://github.com/ha-parcel-integrations/ha-ceska-posta), whose notes explain the carriers' status codes.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE), as the original.
