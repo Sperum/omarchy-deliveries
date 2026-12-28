@@ -1,35 +1,54 @@
 {
   "schemaVersion": 1,
-  "id": "io.github.carloj005.glovo-tracker",
-  "name": "Glovo Tracker",
-  "version": "1.2.0",
-  "author": "Carloj005",
+  "id": "io.github.sperum.deliveries",
+  "name": "Deliveries",
+  "version": "1.4.0",
+  "author": "Sperum",
   "license": "MIT",
-  "description": "Track Glovo delivery orders from the Omarchy bar with live ETA window, route map, progressive stage chimes, standalone PC browser sync, and Flux phone sync.",
+  "description": "Follows deliveries in progress: stage, arrival time and courier distance. Supports Wolt, Foodora (Czechia), and parcels from Balíkovna / Czech Post and Zásilkovna / Packeta.",
   "kinds": [
     "bar-widget"
   ],
   "entryPoints": {
-    "barWidget": "BarWidget.qml"
+    "barWidget": "view/BarWidget.qml"
   },
   "barWidget": {
-    "displayName": "Glovo Tracker",
-    "description": "Glovo order status pill with live ETA window and phone-style delivery popup",
-    "category": "Info",
-    "defaultSection": "right",
+    "displayName": "Deliveries",
+    "description": "Follows deliveries in progress",
+    "category": "Tools",
     "allowMultiple": false,
+    "defaultSection": "right",
     "defaults": {
-      "browserSyncEnabled": false,
-      "browserPollIntervalMinutes": 2,
-      "autoRefreshEnabled": false,
-      "syncFromPhoneEnabled": true,
-      "pollIntervalMinutes": 2,
-      "notifyOnStageChange": true,
-      "notifyOnEtaChange": true,
-      "soundEnabled": true,
-      "showEtaInBar": true,
+      "autoRefresh": true,
+      "notifications": true,
       "hideWhenIdle": false,
-      "orderId": ""
-    }
+      "timeNotifications": true
+    },
+    "schema": [
+      {
+        "key": "autoRefresh",
+        "type": "boolean",
+        "label": "Check connected services in the background",
+        "defaultValue": true
+      },
+      {
+        "key": "notifications",
+        "type": "boolean",
+        "label": "Notify at each step of a delivery",
+        "defaultValue": true
+      },
+      {
+        "key": "timeNotifications",
+        "type": "boolean",
+        "label": "Notify when the arrival time changes",
+        "defaultValue": true
+      },
+      {
+        "key": "hideWhenIdle",
+        "type": "boolean",
+        "label": "Hide when connected with nothing on its way",
+        "defaultValue": false
+      }
+    ]
   }
 }
