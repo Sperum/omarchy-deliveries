@@ -34,6 +34,12 @@ BarWidget {
   property var serviceStatus: ({})
   readonly property var signInNames: namesWith("signin")
   readonly property bool needsSignIn: signInNames.length > 0
+  // A session that always ends soon is only worth the bar's attention while
+  // one of its orders is under way.
+  readonly property bool signInPressing: services.some(function(s) {
+    return signInNames.indexOf(s.name) !== -1
+      && (!s.shortSession || deliveries.some(function(d) { return d.service === s.id && !root.ended(d) }))
+  })
   property bool helperFailed: false
   // The service whose sign-in window is open, and the last one that failed.
   property string connecting: ""
@@ -257,11 +263,13 @@ BarWidget {
     }
   }
 
-  // Stops altogether when nothing is connected or a new sign-in is needed.
+  // Stops when nothing is connected or only new sign-ins are needed, once the
+  // orders last seen have left the card.
   Timer {
     interval: root.pollSeconds * 1000
     repeat: true
-    running: root.autoRefresh && root.connectedServices.length > root.signInNames.length
+    running: root.autoRefresh && root.connected
+      && (root.connectedServices.length > root.signInNames.length || root.deliveries.length > 0)
     onTriggered: root.refresh()
   }
 
@@ -269,9 +277,9 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    visible: !(root.hideWhenIdle && root.connected && !root.needsSignIn && root.deliveries.length === 0 && !root.popupOpen)
-    dimmed: !root.current && !root.needsSignIn
-    active: root.needsSignIn
+    visible: !(root.hideWhenIdle && root.connected && !root.signInPressing && root.deliveries.length === 0 && !root.popupOpen)
+    dimmed: !root.current && !root.signInPressing
+    active: root.signInPressing
     foreground: {
       var ink = root.bar ? root.bar.barForeground : Commons.Color.foreground
       return root.pressing ? root.brandOf(root.current.service, ink.hslLightness > 0.5) : ink

@@ -14,6 +14,7 @@ class Service(kit.Orders):
     COLORS = ("#ff4f93", "#d70f64")
     DOMAIN, SIGN_IN, COOKIE = "foodora.cz", "https://www.foodora.cz/", "token"
     KEEP_PROFILE = True
+    SHORT_SESSION = True       # an hour
     API = "https://cz.fd-api.com/api/v5/tracking/"
     HEADERS = {"Accept": "application/json", "X-FP-API-KEY": "volo", "User-Agent": kit.AGENT}
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.1 – 2027-01-02
+
+- Foodora ends its session an hour after each sign-in. With `hideWhenIdle`, that no longer brings the icon back unless a Foodora order is under way.
+- An order whose session ended leaves the card an hour after it was last seen, instead of staying.
+
 ## 1.6.0 – 2026-12-28
 
 - Follows parcels from GLS, One by Allegro (formerly WE|DO) and AliExpress (Cainiao), by number and without an account.
