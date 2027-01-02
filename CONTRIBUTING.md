@@ -6,7 +6,7 @@
 - `lib/kit.py`: what the services share: requests, safe parsing, keyring, sign-in window.
 - `bin/deliveries`: the helper the widget runs. Finds the services, polls them, decides what to notify about, and prints JSON.
 - All Python uses the standard library only.
-- `ui/`: the bar widget and its card, in QML. It only shows what the helper prints.
+- `widget/`: the bar widget and its card, in QML. It only shows what the helper prints.
 - `i18n/`: one file per language.
 - `tests/test_deliveries.py`: no network and no keyring.
 
@@ -68,7 +68,7 @@ If a carrier's official service needs a personal key, do not put one in the code
 
 ### Orders behind a sign-in
 
-Base the class on `kit.Orders`: give `DOMAIN`, `SIGN_IN` and `COOKIE`, then write `connect(token)` and `poll(followed)`. The window, the keyring and the notifications are taken care of. `services/foodora.py` reads its session from a cookie, `services/glovo.py` from the site's local storage.
+Base the class on `kit.Orders`: give `DOMAIN`, `SIGN_IN` and `COOKIE`, then write `connect(token)` and `poll(followed)`. The window, the keyring and the notifications are taken care of. `services/foodora.py` reads its session from a cookie, `services/glovo.py` from the site's local storage. Set `SHORT_SESSION` when the session cannot be renewed and ends soon after each sign-in.
 
 `lib/kit.py` lists the stages and every field a service may return, in `blank()`. Leave out what the service does not say.
 

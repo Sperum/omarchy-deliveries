@@ -85,6 +85,14 @@ class Polling(unittest.TestCase):
         d.set_connected("wolt", True)
         self.assertEqual(self.step()[0]["status"], {"wolt": "ok"})
 
+    def test_order_leaves_after_its_session_ended(self):
+        self.step(d.SERVICES["wolt"].parse("a", payload()))
+        self.assertEqual(len(self.step(error=d.kit.AuthError("x"))[0]["deliveries"]), 1)
+        self.assertEqual(len(self.step()[0]["deliveries"]), 1)
+        self.clock += d.kit.LOST_SECONDS
+        result, events = self.step()
+        self.assertEqual((result["deliveries"], result["status"], events), ([], {"wolt": "signin"}, []))
+
     def test_second_monitor_uses_cache_without_events(self):
         self.step(d.SERVICES["wolt"].parse("a", payload("production", mine=False)))
         self.step(d.SERVICES["wolt"].parse("a", payload()))

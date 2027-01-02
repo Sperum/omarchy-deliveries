@@ -57,6 +57,8 @@ No administrator rights are needed.
 
 **Wolt, Foodora and Glovo**: open the gear and click **Connect**. A separate browser window opens; sign in there. It closes by itself once the session is saved, which can take up to about 30 seconds.
 
+Foodora ends its session after an hour, and renewing it is behind a robot check. Sign in again when you order, from the card or with `bin/deliveries connect foodora`: an order placed without a session is not followed.
+
 **Parcels**: copy a number (`DR1234567890E`, `Z1234567890`, `LP00123456789012`) or a tracking link, open the gear and click **Add copied number**. The carrier is recognised from the number. A delivered parcel leaves the list after a day or two.
 
 ### Settings
@@ -66,7 +68,7 @@ No administrator rights are needed.
 | `autoRefresh` | on | Check connected services in the background |
 | `notifications` | on | Notify at each step |
 | `timeNotifications` | on | Notify when the arrival time changes |
-| `hideWhenIdle` | off | Hide the icon when nothing is on its way |
+| `hideWhenIdle` | off | Hide the icon when nothing is on its way. An ended Foodora session does not show it either |
 
 ```bash
 omarchy bar set io.github.sperum.deliveries hideWhenIdle true --json
@@ -91,7 +93,7 @@ Nothing is contacted until you connect a service or add a parcel. After that, ea
 | Service | Hosts | How often |
 |---|---|---|
 | Wolt | `wolt.com` subdomains | Every 2 minutes; every 30 seconds with an order in progress, 15 with a courier on the way |
-| Foodora | `cz.fd-api.com`, and `www.foodora.cz` to sign in and renew the session | The same |
+| Foodora | `cz.fd-api.com`, and `www.foodora.cz` to sign in | The same |
 | Glovo | `api.glovoapp.com`, and `glovoapp.com` to sign in | The same |
 | Balíkovna | `b2c.cpost.cz` | Every 30 minutes |
 | Zásilkovna | `tracking.packeta.com` | Every 30 minutes |
@@ -104,7 +106,7 @@ Several carriers use the same number formats. When you add a parcel, its number 
 Turning `autoRefresh` off stops the background checks; the card still refreshes when you open it.
 
 - Sessions are kept in the desktop keyring. They are never printed, logged or put on a command line.
-- The sign-in window uses its own browser profile, never your everyday one. Foodora's is kept so the session can be renewed; the others are deleted.
+- The sign-in window uses its own browser profile, never your everyday one. Foodora's is kept so that signing in again is quicker; the others are deleted.
 - Parcel numbers are kept in `~/.local/state/omarchy/deliveries-parcels.json`, readable only by you.
 - The plugin sends no statistics, and nothing to its author.
 - Text from the services is shown as plain text and limited in length.

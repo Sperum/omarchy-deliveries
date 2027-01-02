@@ -169,9 +169,11 @@ def poll(asked=False):
             continue
         every = 0 if service in ORDERS else 60 if asked else SERVICES[service].EVERY
         mine = {k: v for k, v in known.items() if v["service"] == service}
+        # Without a session nothing tells how an order went: let it go after a while.
+        recent = {k: v for k, v in mine.items() if now - v.get("seen", 0) < kit.LOST_SECONDS}
         if service in cache.get("ended", []):      # until the next sign-in
             status[service] = "signin"
-            remember.update(mine)
+            remember.update(recent)
             continue
         if every and 0 <= now - checked.get(service, 0) < every:
             status[service] = "ok"
@@ -189,7 +191,7 @@ def poll(asked=False):
         except Exception as error:      # one faulty service must not hide the others
             status[service], detail, found = "error", f"{service}: {type(error).__name__}", None
         if found is None:      # keep what we last knew rather than blanking it
-            remember.update(mine)
+            remember.update(recent if status[service] == "signin" else mine)
             continue
         for item in found:
             key = f"{service}:{item['id']}"
@@ -201,7 +203,7 @@ def poll(asked=False):
                 told = item["etaMs"] or told
             ended = item["stage"] in kit.ENDED
             remember[key] = {
-                "service": service, "id": item["id"], "stage": item["stage"], "item": item, "told": told,
+                "service": service, "id": item["id"], "stage": item["stage"], "item": item, "told": told, "seen": now,
                 "near": bool(before and before.get("near")) or (item["distance"] or 1e9) <= kit.CLOSE_METRES,
                 "ended": now if ended else None}
         # Ended orders are no longer looked up; show them a little longer.
@@ -260,7 +262,8 @@ def main(args):
     if args == ["init"]:
         if not os.path.exists(kit.CONNECTED):
             kit.write_json(kit.CONNECTED, {"services": []})
-        print(json.dumps([{"id": i, "name": s.name, "colors": s.COLORS, "parcels": i in PARCELS} for i, s in SERVICES.items()]))
+        print(json.dumps([{"id": i, "name": s.name, "colors": s.COLORS, "parcels": i in PARCELS,
+                           "shortSession": getattr(s, "SHORT_SESSION", False)} for i, s in SERVICES.items()]))
         return 0
     if len(args) == 2 and args[0] == "shape" and args[1] in ORDERS:
         with open(os.path.join(kit.RUN_DIR, "lock"), "w") as lock:

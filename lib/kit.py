@@ -27,6 +27,7 @@ MAX_BYTES = 2 * 1024 * 1024
 MAX_ORDERS = 5
 CACHE_SECONDS = 8          # one bar per monitor asks; only the first goes online
 DELIVERED_SECONDS = 600    # how long a finished order stays on the card
+LOST_SECONDS = 3600        # and one whose session ended, since it was last seen
 CLOSE_METRES = 400
 SIGN_IN_SECONDS = 600
 TIME_CHANGE = 5 * 60      # an arrival time that moves less is not worth a notification
@@ -398,6 +399,9 @@ class Orders:
     # Keep the window's profile only if a later sign-in is easier with it.
     KEEP_PROFILE = False
     STORAGE = None
+    # The session ends by itself soon after each sign-in: the bar then only
+    # asks for a new one while an order is under way.
+    SHORT_SESSION = False
 
     def __init__(self):
         self.secret = load_secret(self.ID)
